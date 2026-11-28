@@ -33,11 +33,12 @@ west update --group-filter +babblesim
 make -C tools/bsim everything
 ```
 
-Then point the test runner at it with two environment variables:
+Then point the test runner at it with two environment variables (both should be
+absolute paths):
 
 ```sh
-export BSIM_OUT_PATH=/path/to/tools/bsim
-export BSIM_COMPONENTS_PATH=/path/to/tools/bsim/components
+export BSIM_OUT_PATH=/absolute/path/to/tools/bsim
+export BSIM_COMPONENTS_PATH=/absolute/path/to/tools/bsim/components
 ```
 
 If you are using the [ZMK devcontainer](./setup/container.mdx), this setup is handled for you: the
@@ -106,7 +107,7 @@ Each test case directory contains:
 Mock key presses are defined on the `kscan` node using the
 `ZMK_MOCK_PRESS(row, col, msec)` and `ZMK_MOCK_RELEASE(row, col, msec)`
 macros from `dt-bindings/zmk/kscan_mock.h`, where `msec` is a delay that is
-scheduled before that event fires:
+scheduled after that event fires:
 
 ```dts
 &kscan {
