@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#ifdef CONFIG_ZMK_BATTERY_REPORTING_USB_SEPARATE_INTERFACES
+#define SUPPRESS_BATTERY_HID_REPORT
+#endif
+
+#include <stdio.h>
+
 #include <zephyr/device.h>
 #include <zephyr/init.h>
 
@@ -207,7 +213,113 @@ static const struct hid_ops ops = {
     .set_report = set_report_cb,
 };
 
-static int zmk_usb_hid_send_report(const uint8_t *report, size_t len) {
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB_SEPARATE_INTERFACES)
+
+struct batt_iface {
+    const uint8_t *desc;
+    size_t desc_len;
+    uint8_t battery_index;
+    const struct device *dev;
+    struct k_sem sem;
+};
+
+#if DT_HAS_CHOSEN(zmk_battery_proxy)
+
+#define BATT_IFACE_INPUT_MARKER                                                                    \
+    HID_USAGE_PAGE(HID_USAGE_GEN_DESKTOP), HID_USAGE(0x00),                                        \
+        HID_COLLECTION(HID_COLLECTION_PHYSICAL), HID_END_COLLECTION,
+
+#define BATT_IFACE_DESC_NAME(node_id) UTIL_CAT(batt_iface_desc_, DT_NODE_CHILD_IDX(node_id))
+
+#define BATT_IFACE_DESC(node_id)                                                                   \
+    COND_CODE_0(                                                                                   \
+        DT_PROP(node_id, hidden),                                                                  \
+        (static const uint8_t BATT_IFACE_DESC_NAME(node_id)[] = {ZMK_HID_BATTERY_REPORT_DESC_WITH( \
+             DT_NODE_CHILD_IDX(node_id), BATT_IFACE_INPUT_MARKER)};),                              \
+        ())
+
+DT_FOREACH_CHILD(DT_CHOSEN(zmk_battery_proxy), BATT_IFACE_DESC)
+
+#define BATT_IFACE_ENTRY(node_id)                                                                  \
+    COND_CODE_0(DT_PROP(node_id, hidden),                                                          \
+                (                                                                                  \
+                    {                                                                              \
+                        .desc = BATT_IFACE_DESC_NAME(node_id),                                     \
+                        .desc_len = sizeof(BATT_IFACE_DESC_NAME(node_id)),                         \
+                        .battery_index = DT_NODE_CHILD_IDX(node_id),                               \
+                    }, ),                                                                          \
+                ())
+
+static struct batt_iface batt_ifaces[] = {
+    DT_FOREACH_CHILD(DT_CHOSEN(zmk_battery_proxy), BATT_IFACE_ENTRY)};
+
+#else
+
+static const uint8_t batt_iface_desc_0[] = {
+    ZMK_HID_BATTERY_REPORT_DESC_WITH(0, BATT_IFACE_INPUT_MARKER)};
+
+static struct batt_iface batt_ifaces[] = {
+    {.desc = batt_iface_desc_0, .desc_len = sizeof(batt_iface_desc_0), .battery_index = 0}};
+
+#endif
+
+BUILD_ASSERT(CONFIG_USB_HID_DEVICE_COUNT >= 1 + ARRAY_SIZE(batt_ifaces),
+             "USB_HID_DEVICE_COUNT must be one more than the number of reported batteries");
+
+static struct batt_iface *batt_iface_by_dev(const struct device *dev) {
+    for (size_t i = 0; i < ARRAY_SIZE(batt_ifaces); i++) {
+        if (batt_ifaces[i].dev == dev) {
+            return &batt_ifaces[i];
+        }
+    }
+    return NULL;
+}
+
+static struct batt_iface *batt_iface_by_battery(uint8_t battery_index) {
+    for (size_t i = 0; i < ARRAY_SIZE(batt_ifaces); i++) {
+        if (batt_ifaces[i].battery_index == battery_index) {
+            return &batt_ifaces[i];
+        }
+    }
+    return NULL;
+}
+
+static void batt_in_ready_cb(const struct device *dev) {
+    struct batt_iface *iface = batt_iface_by_dev(dev);
+    if (iface != NULL) {
+        k_sem_give(&iface->sem);
+    }
+}
+
+static int batt_get_report_cb(const struct device *dev, struct usb_setup_packet *setup,
+                              int32_t *len, uint8_t **data) {
+    if ((setup->wValue & HID_GET_REPORT_TYPE_MASK) != HID_REPORT_TYPE_INPUT) {
+        return -ENOTSUP;
+    }
+
+    struct batt_iface *iface = batt_iface_by_dev(dev);
+    if (iface == NULL) {
+        return -EINVAL;
+    }
+
+    struct zmk_hid_battery_report *report = zmk_hid_get_battery_report(iface->battery_index);
+    if (report == NULL) {
+        return -EINVAL;
+    }
+    *data = (uint8_t *)report;
+    *len = sizeof(*report);
+    return 0;
+}
+
+static const struct hid_ops batt_ops = {
+    .int_in_ready = batt_in_ready_cb,
+    .get_report = batt_get_report_cb,
+};
+
+#endif // IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB_SEPARATE_INTERFACES)
+
+static int send_report_on(const struct device *dev, struct k_sem *sem, const uint8_t *report,
+                          size_t len) {
     switch (zmk_usb_get_status()) {
     case USB_DC_SUSPEND:
         return usb_wakeup_request();
@@ -217,15 +329,19 @@ static int zmk_usb_hid_send_report(const uint8_t *report, size_t len) {
     case USB_DC_UNKNOWN:
         return -ENODEV;
     default:
-        k_sem_take(&hid_sem, K_MSEC(30));
-        int err = hid_int_ep_write(hid_dev, report, len, NULL);
+        k_sem_take(sem, K_MSEC(30));
+        int err = hid_int_ep_write(dev, report, len, NULL);
 
         if (err) {
-            k_sem_give(&hid_sem);
+            k_sem_give(sem);
         }
 
         return err;
     }
+}
+
+static int zmk_usb_hid_send_report(const uint8_t *report, size_t len) {
+    return send_report_on(hid_dev, &hid_sem, report, len);
 }
 
 int zmk_usb_hid_send_keyboard_report(void) {
@@ -270,7 +386,16 @@ int zmk_usb_hid_send_battery_report_by_index(uint8_t battery_index) {
     if (report == NULL) {
         return -EINVAL;
     }
+
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB_SEPARATE_INTERFACES)
+    struct batt_iface *iface = batt_iface_by_battery(battery_index);
+    if (iface == NULL || iface->dev == NULL) {
+        return -EINVAL;
+    }
+    return send_report_on(iface->dev, &iface->sem, (uint8_t *)report, sizeof(*report));
+#else
     return zmk_usb_hid_send_report((uint8_t *)report, sizeof(*report));
+#endif
 }
 
 // Legacy function for backwards compatibility - sends first battery
@@ -291,6 +416,24 @@ static int zmk_usb_hid_init(void) {
 #endif /* IS_ENABLED(CONFIG_ZMK_USB_BOOT) */
 
     usb_hid_init(hid_dev);
+
+#if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB_SEPARATE_INTERFACES)
+    for (size_t i = 0; i < ARRAY_SIZE(batt_ifaces); i++) {
+        char name[8];
+        snprintf(name, sizeof(name), "HID_%d", (int)(i + 1));
+
+        struct batt_iface *iface = &batt_ifaces[i];
+        iface->dev = device_get_binding(name);
+        if (iface->dev == NULL) {
+            LOG_ERR("Unable to locate HID device %s for battery %d", name, iface->battery_index);
+            continue;
+        }
+
+        k_sem_init(&iface->sem, 1, 1);
+        usb_hid_register_device(iface->dev, iface->desc, iface->desc_len, &batt_ops);
+        usb_hid_init(iface->dev);
+    }
+#endif // IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB_SEPARATE_INTERFACES)
 
     return 0;
 }

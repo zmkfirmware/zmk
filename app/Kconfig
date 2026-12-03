@@ -407,6 +407,14 @@ config ZMK_BATTERY_REPORTING_USB
     bool "Report Battery Level over USB HID"
     depends on ZMK_USB
 
+config ZMK_BATTERY_REPORTING_USB_SEPARATE_INTERFACES
+    bool "Report each battery on its own USB HID interface"
+    depends on ZMK_BATTERY_REPORTING_USB
+    help
+      Experimental. Moves every reported battery out of the main HID interface
+      into a USB HID interface of its own. Requires USB_HID_DEVICE_COUNT to be at
+      least one more than the number of reported batteries.
+
 config ZMK_BATTERY_CHARGE_STATUS
     bool "Report whether the battery is charging"
     default y

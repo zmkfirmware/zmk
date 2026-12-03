@@ -125,6 +125,26 @@
 #define HID_USAGE_VENDOR_BATTERY_PAGE 0xFF00
 #define HID_USAGE_VENDOR_BATTERY 0x14
 
+// Define a battery report descriptor for each battery
+#define ZMK_HID_BATTERY_REPORT_DESC(IDX, _) ZMK_HID_BATTERY_REPORT_DESC_WITH(IDX)
+
+#define ZMK_HID_BATTERY_REPORT_DESC_WITH(IDX, ...)                                                 \
+    HID_USAGE_PAGE16(HID_USAGE_VENDOR_BATTERY_PAGE), HID_USAGE(HID_USAGE_VENDOR_BATTERY),          \
+        HID_COLLECTION(HID_COLLECTION_APPLICATION),                                                \
+        HID_REPORT_ID(ZMK_HID_REPORT_ID_BATTERY_BASE + IDX),                                       \
+        __VA_ARGS__ HID_USAGE_PAGE(HID_USAGE_BATTERY_SYSTEM),                                      \
+                                                                                                   \
+        HID_USAGE(HID_USAGE_BATTERY_SYSTEM_ABSOLUTE_STATE_OF_CHARGE), HID_LOGICAL_MIN8(0),         \
+        HID_LOGICAL_MAX8(100), HID_PHYSICAL_MIN8(0), HID_PHYSICAL_MAX8(100),                       \
+        HID_REPORT_SIZE(0x08), HID_REPORT_COUNT(0x01),                                             \
+        HID_INPUT(ZMK_HID_MAIN_VAL_DATA | ZMK_HID_MAIN_VAL_VAR | ZMK_HID_MAIN_VAL_ABS),            \
+                                                                                                   \
+        HID_USAGE(HID_USAGE_BATTERY_SYSTEM_CHARGING), HID_LOGICAL_MIN8(0), HID_LOGICAL_MAX8(1),    \
+        HID_PHYSICAL_MIN8(0), HID_PHYSICAL_MAX8(1), HID_REPORT_SIZE(0x08), HID_REPORT_COUNT(0x01), \
+        HID_INPUT(ZMK_HID_MAIN_VAL_DATA | ZMK_HID_MAIN_VAL_VAR | ZMK_HID_MAIN_VAL_ABS),            \
+                                                                                                   \
+        HID_END_COLLECTION,
+
 static const uint8_t zmk_hid_report_desc[] = {
     HID_USAGE_PAGE(HID_USAGE_GEN_DESKTOP), HID_USAGE(HID_USAGE_GD_KEYBOARD),
     HID_COLLECTION(HID_COLLECTION_APPLICATION), HID_REPORT_ID(ZMK_HID_REPORT_ID_KEYBOARD),
@@ -226,23 +246,6 @@ static const uint8_t zmk_hid_report_desc[] = {
 #endif // IS_ENABLED(CONFIG_ZMK_POINTING)
 
 #if !defined(SUPPRESS_BATTERY_HID_REPORT) && IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB)
-// Define a battery report descriptor for each battery
-#define ZMK_HID_BATTERY_REPORT_DESC(IDX, _)                                                        \
-    HID_USAGE_PAGE16(HID_USAGE_VENDOR_BATTERY_PAGE), HID_USAGE(HID_USAGE_VENDOR_BATTERY),          \
-        HID_COLLECTION(HID_COLLECTION_APPLICATION),                                                \
-        HID_REPORT_ID(ZMK_HID_REPORT_ID_BATTERY_BASE + IDX),                                       \
-        HID_USAGE_PAGE(HID_USAGE_BATTERY_SYSTEM),                                                  \
-                                                                                                   \
-        HID_USAGE(HID_USAGE_BATTERY_SYSTEM_ABSOLUTE_STATE_OF_CHARGE), HID_LOGICAL_MIN8(0),         \
-        HID_LOGICAL_MAX8(100), HID_PHYSICAL_MIN8(0), HID_PHYSICAL_MAX8(100),                       \
-        HID_REPORT_SIZE(0x08), HID_REPORT_COUNT(0x01),                                             \
-        HID_INPUT(ZMK_HID_MAIN_VAL_DATA | ZMK_HID_MAIN_VAL_VAR | ZMK_HID_MAIN_VAL_ABS),            \
-                                                                                                   \
-        HID_USAGE(HID_USAGE_BATTERY_SYSTEM_CHARGING), HID_LOGICAL_MIN8(0), HID_LOGICAL_MAX8(1),    \
-        HID_PHYSICAL_MIN8(0), HID_PHYSICAL_MAX8(1), HID_REPORT_SIZE(0x08), HID_REPORT_COUNT(0x01), \
-        HID_INPUT(ZMK_HID_MAIN_VAL_DATA | ZMK_HID_MAIN_VAL_VAR | ZMK_HID_MAIN_VAL_ABS),            \
-                                                                                                   \
-        HID_END_COLLECTION,
 
 // Generate battery report descriptors from device tree
 // Each non-hidden battery in the zmk_battery_proxy node gets a descriptor
