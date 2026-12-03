@@ -172,11 +172,8 @@ static void bls_notify(const struct bt_gatt_service_static *svc,
         BT_GATT_SERVICE(UTIL_CAT(attr_, _name))
 
 // Get default CPF description as a literal number for a keyboard part.
-// For the central (part 0), default is "main" (0x0106, 262) unless reporting lowest charge, in
-// which case use "first" (1). For peripherals, always start from "second" (2) onwards.
-#define BAT_REPORT_GET_DEFAULT_CPF_DESC(idx)                                                       \
-    COND_CODE_0(idx, (COND_CODE_1(CONFIG_ZMK_BATTERY_PROXY_REPORT_LOWEST_CHARGE, (1), (262))),     \
-                (UTIL_INC(idx)))
+// The central is "first" (1), peripherals "second" (2) onwards.
+#define BAT_REPORT_GET_DEFAULT_CPF_DESC(idx) UTIL_INC(idx)
 
 // Get default display name for a keyboard part.
 #define BAT_REPORT_GET_DEFAULT_DISPLAY_NAME(idx)                                                   \
@@ -311,7 +308,7 @@ ZMK_BT_GATT_SERVICE_DEFINE(
         .exponent = 0x0,
         .unit = 0x27AD,        /* Percentage */
         .name_space = 0x01,    /* Bluetooth SIG */
-        .description = 0x0106, /* "main" */
+        .description = 0x0000, /* "unknown" */
     }})),
     BT_GATT_CUD("Lowest Charge", BT_GATT_PERM_READ), BAS_BLS_ATTRS(BAS_LOWEST_CHARGE_INDEX));
 #endif // IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_BLE)
