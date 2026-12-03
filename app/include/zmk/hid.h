@@ -77,9 +77,9 @@
 #define ZMK_HID_REPORT_ID_LEDS 0x01
 #define ZMK_HID_REPORT_ID_CONSUMER 0x02
 #define ZMK_HID_REPORT_ID_MOUSE 0x03
-#define ZMK_HID_REPORT_ID_BATTERY 0x04
+#define ZMK_HID_REPORT_ID_BATTERY 0x90
 // Support for multiple battery reports
-#define ZMK_HID_REPORT_ID_BATTERY_BASE 0x04
+#define ZMK_HID_REPORT_ID_BATTERY_BASE 0x90
 
 // Number of battery reports - determined by device tree configuration
 #if IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB)
@@ -118,6 +118,12 @@
 #define HID_USAGE16(a, b) HID_ITEM(HID_ITEM_TAG_USAGE, HID_ITEM_TYPE_LOCAL, 2), a, b
 
 #define HID_USAGE16_SINGLE(a) HID_USAGE16((a & 0xFF), ((a >> 8) & 0xFF))
+
+#define HID_USAGE_PAGE16(a)                                                                        \
+    HID_ITEM(HID_ITEM_TAG_USAGE_PAGE, HID_ITEM_TYPE_GLOBAL, 2), ((a) & 0xFF), (((a) >> 8) & 0xFF)
+
+#define HID_USAGE_VENDOR_BATTERY_PAGE 0xFF00
+#define HID_USAGE_VENDOR_BATTERY 0x14
 
 static const uint8_t zmk_hid_report_desc[] = {
     HID_USAGE_PAGE(HID_USAGE_GEN_DESKTOP), HID_USAGE(HID_USAGE_GD_KEYBOARD),
@@ -222,9 +228,10 @@ static const uint8_t zmk_hid_report_desc[] = {
 #if !defined(SUPPRESS_BATTERY_HID_REPORT) && IS_ENABLED(CONFIG_ZMK_BATTERY_REPORTING_USB)
 // Define a battery report descriptor for each battery
 #define ZMK_HID_BATTERY_REPORT_DESC(IDX, _)                                                        \
-    HID_USAGE_PAGE(HID_USAGE_POWER), HID_USAGE(HID_USAGE_POWER_POWER_SUPPLY),                      \
-        HID_COLLECTION(HID_COLLECTION_APPLICATION), HID_USAGE_PAGE(HID_USAGE_BATTERY_SYSTEM),      \
+    HID_USAGE_PAGE16(HID_USAGE_VENDOR_BATTERY_PAGE), HID_USAGE(HID_USAGE_VENDOR_BATTERY),          \
+        HID_COLLECTION(HID_COLLECTION_APPLICATION),                                                \
         HID_REPORT_ID(ZMK_HID_REPORT_ID_BATTERY_BASE + IDX),                                       \
+        HID_USAGE_PAGE(HID_USAGE_BATTERY_SYSTEM),                                                  \
                                                                                                    \
         HID_USAGE(HID_USAGE_BATTERY_SYSTEM_ABSOLUTE_STATE_OF_CHARGE), HID_LOGICAL_MIN8(0),         \
         HID_LOGICAL_MAX8(100), HID_PHYSICAL_MIN8(0), HID_PHYSICAL_MAX8(100),                       \
@@ -247,11 +254,11 @@ static const uint8_t zmk_hid_report_desc[] = {
     DT_FOREACH_CHILD(DT_CHOSEN(zmk_battery_proxy), ZMK_HID_BATTERY_REPORT_DESC_DT)
 #else
     // Fallback to a single battery report descriptor for boards without zmk_battery_proxy
-    HID_USAGE_PAGE(HID_USAGE_POWER),
-    HID_USAGE(HID_USAGE_POWER_POWER_SUPPLY),
+    HID_USAGE_PAGE16(HID_USAGE_VENDOR_BATTERY_PAGE),
+    HID_USAGE(HID_USAGE_VENDOR_BATTERY),
     HID_COLLECTION(HID_COLLECTION_APPLICATION),
-    HID_USAGE_PAGE(HID_USAGE_BATTERY_SYSTEM),
     HID_REPORT_ID(ZMK_HID_REPORT_ID_BATTERY),
+    HID_USAGE_PAGE(HID_USAGE_BATTERY_SYSTEM),
 
     HID_USAGE(HID_USAGE_BATTERY_SYSTEM_ABSOLUTE_STATE_OF_CHARGE),
     HID_LOGICAL_MIN8(0),
