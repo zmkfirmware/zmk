@@ -105,6 +105,11 @@ config ZMK_BEHAVIOR_TAP_DANCE_MAX_HELD
 
 endif
 
+config ZMK_BEHAVIOR_MOUSE_KEY_ACCELERATED
+    bool
+    default y
+    depends on DT_HAS_ZMK_BEHAVIOR_MOUSE_KEY_ACCELERATED_ENABLED && ZMK_POINTING
+
 config ZMK_BEHAVIOR_INPUT_TWO_AXIS
     bool
     default y

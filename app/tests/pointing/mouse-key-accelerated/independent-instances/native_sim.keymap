@@ -1,0 +1,45 @@
+/*
+ * Copyright (c) 2026 The ZMK Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <behaviors.dtsi>
+#include <behaviors/mouse_key_accelerated.dtsi>
+#include <dt-bindings/zmk/kscan_mock.h>
+#include <dt-bindings/zmk/mouse-key-accelerated.h>
+
+/ {
+    keymap {
+        compatible = "zmk,keymap";
+        default_layer {
+            bindings = <
+                &mka MK_MOVE_RIGHT &other_mka MK_MOVE_LEFT
+                &mka MK_ACCEL_2 &none
+            >;
+        };
+    };
+};
+
+/ {
+    behaviors {
+        other_mka: other_mouse_keys {
+            compatible = "zmk,behavior-mouse-key-accelerated";
+            #binding-cells = <1>;
+        };
+    };
+    other_mka_listener {
+        compatible = "zmk,input-listener";
+        device = <&other_mka>;
+    };
+};
+
+&kscan {
+    events = <
+        ZMK_MOCK_PRESS(1,0,5)
+        ZMK_MOCK_PRESS(0,0,15)
+        ZMK_MOCK_PRESS(0,1,17)
+        ZMK_MOCK_RELEASE(0,0,50)
+        ZMK_MOCK_RELEASE(0,1,10)
+        ZMK_MOCK_RELEASE(1,0,100)
+    >;
+};
