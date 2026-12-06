@@ -5,7 +5,9 @@ sidebar_label: Sticky Key
 
 ## Summary
 
-A sticky key stays pressed until another key is pressed. It is often used for 'sticky shift'. By using a sticky shift, you don't have to hold the shift key to write a capital.
+A sticky key stays pressed until another keycode is sent. It is often used for 'sticky shift'. By using a sticky shift, you don't have to hold the shift key to write a capital. Physical key presses that do not send a keycode do not release it.
+
+`&sk` is a predefined instance of the generic `zmk,behavior-sticky-key` behavior with `bindings = <&kp>`. The [example below](#example) shows how to define a custom instance.
 
 ### Behavior Binding
 
@@ -28,7 +30,7 @@ You can use any keycode that works for `&kp` as parameter to `&sk`:
 
 #### `release-after-ms`
 
-By default, sticky keys stay pressed for a second if you don't press any other key. You can configure this with the `release-after-ms` setting.
+By default, sticky keys stay pressed for a second if no other keycode is sent. You can configure this with the `release-after-ms` setting.
 
 #### `quick-release`
 
