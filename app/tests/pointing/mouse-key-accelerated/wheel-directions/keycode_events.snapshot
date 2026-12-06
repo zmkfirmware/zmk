@@ -1,0 +1,4 @@
+scroll 0/1
+scroll 0/-1
+scroll -1/0
+scroll 1/0

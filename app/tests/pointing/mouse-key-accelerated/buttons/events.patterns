@@ -1,0 +1,5 @@
+/Mouse movement set to 0\/0/d
+/Mouse scroll set to 0\/0/d
+s/.*hid_mouse_movement_set: Mouse movement set to /move /p
+s/.*hid_mouse_scroll_set: Mouse scroll set to /scroll /p
+s/.*hid_mouse_button_.*: Mouse buttons set to /buttons /p

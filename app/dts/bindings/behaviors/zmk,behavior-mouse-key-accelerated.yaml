@@ -1,0 +1,50 @@
+# Copyright (c) 2026 The ZMK Contributors
+# SPDX-License-Identifier: MIT
+
+description: Accelerated mouse key behavior
+
+compatible: "zmk,behavior-mouse-key-accelerated"
+
+include: one_param.yaml
+
+properties:
+  mousekey-delay:
+    type: int
+    default: 10
+    description: Delay before the first pointer report, in milliseconds.
+  mousekey-interval:
+    type: int
+    default: 20
+    description: Time between pointer reports, in milliseconds.
+  mousekey-move-delta:
+    type: int
+    default: 8
+    description: Minimum accelerated pointer step and scale for the maximum pointer step.
+  mousekey-max-speed:
+    type: int
+    default: 10
+    description: Maximum pointer step as a multiple of mousekey-move-delta.
+  mousekey-time-to-max:
+    type: int
+    default: 30
+    description: Pointer ramp duration after the initial delay, in milliseconds. Zero disables acceleration.
+  mousekey-wheel-delay:
+    type: int
+    default: 10
+    description: Delay before the first scroll report, in milliseconds.
+  mousekey-wheel-interval:
+    type: int
+    default: 80
+    description: Time between scroll reports, in milliseconds.
+  mousekey-wheel-delta:
+    type: int
+    default: 1
+    description: Minimum accelerated scroll step and scale for the maximum scroll step.
+  mousekey-wheel-max-speed:
+    type: int
+    default: 8
+    description: Maximum scroll step as a multiple of mousekey-wheel-delta.
+  mousekey-wheel-time-to-max:
+    type: int
+    default: 40
+    description: Scroll ramp duration after the initial delay, in milliseconds. Zero disables acceleration.

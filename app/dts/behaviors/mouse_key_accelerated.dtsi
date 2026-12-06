@@ -1,0 +1,20 @@
+/*
+ * Copyright (c) 2026 The ZMK Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+/ {
+    behaviors {
+        /omit-if-no-ref/ mka: mouse_key_accelerated {
+            compatible = "zmk,behavior-mouse-key-accelerated";
+            #binding-cells = <1>;
+            display-name = "Accelerated mouse keys";
+        };
+    };
+
+    mka_input_listener: mka_input_listener {
+        compatible = "zmk,input-listener";
+        device = <&mka>;
+    };
+};
