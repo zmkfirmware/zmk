@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020 The ZMK Contributors
+ * Copyright (c) 2026 The ZMK Contributors
  *
  * SPDX-License-Identifier: MIT
  */
@@ -22,7 +22,7 @@ static sys_slist_t widgets = SYS_SLIST_STATIC_INIT(&widgets);
 
 struct output_status_state {
     struct zmk_endpoint_instance selected_endpoint;
-    enum zmk_transport preferred_transport;
+    struct zmk_endpoint_instance preferred_endpoint;
     bool active_profile_connected;
     bool active_profile_bonded;
 };
@@ -30,7 +30,7 @@ struct output_status_state {
 static struct output_status_state get_state(const zmk_event_t *_eh) {
     return (struct output_status_state){
         .selected_endpoint = zmk_endpoint_get_selected(),
-        .preferred_transport = zmk_endpoint_get_preferred_transport(),
+        .preferred_endpoint = zmk_endpoint_get_preferred(),
         .active_profile_connected = zmk_ble_active_profile_is_connected(),
         .active_profile_bonded = !zmk_ble_active_profile_is_open(),
     };
@@ -39,15 +39,15 @@ static struct output_status_state get_state(const zmk_event_t *_eh) {
 static void set_status_symbol(lv_obj_t *label, struct output_status_state state) {
     char text[20] = {};
 
-    enum zmk_transport transport = state.selected_endpoint.transport;
-    bool connected = transport != ZMK_TRANSPORT_NONE;
+    struct zmk_endpoint_instance endpoint = state.selected_endpoint;
+    bool connected = endpoint.transport != ZMK_TRANSPORT_NONE;
 
     // If we aren't connected, show what we're *trying* to connect to.
     if (!connected) {
-        transport = state.preferred_transport;
+        endpoint = state.preferred_endpoint;
     }
 
-    switch (transport) {
+    switch (endpoint.transport) {
     case ZMK_TRANSPORT_NONE:
         strcat(text, LV_SYMBOL_CLOSE);
         break;
