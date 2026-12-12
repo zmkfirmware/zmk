@@ -8,6 +8,10 @@ on:
         default: "build.yaml"
         required: false
         type: string
+      # The West workspace is created in the parent directory of `config_path`.
+      # A module nested in a subdirectory (e.g.,
+      # `dot_config/zmk/zephyr/module.yml` with `config_path:
+      # dot_config/zmk/config`) is not supported.
       config_path:
         description: "Path to the config directory"
         default: "config"
@@ -83,12 +87,14 @@ jobs:
         run: |
           if [ -e zephyr/module.yml ]; then
             export zmk_load_arg=" -DZMK_EXTRA_MODULES='${GITHUB_WORKSPACE}'"
-            new_tmp_dir="${TMPDIR:-/tmp}/zmk-config"
-            mkdir -p "${new_tmp_dir}"
-            echo "base_dir=${new_tmp_dir}" >> $GITHUB_ENV
+            base_dir="${TMPDIR:-/tmp}/zmk-config"
+            mkdir -p "${base_dir}"
           else
-            echo "base_dir=${GITHUB_WORKSPACE}" >> $GITHUB_ENV
+            base_dir="${GITHUB_WORKSPACE}"
           fi
+          echo "base_dir=${base_dir}" >> $GITHUB_ENV
+          # `west init -l` makes the parent of the manifest directory the West workspace.
+          echo "west_working_dir=${base_dir}/$(dirname "${{ inputs.config_path }}")" >> $GITHUB_ENV
 
           if [ -n "${snippet}" ]; then
             extra_west_args="-S \"${snippet}\""
@@ -103,7 +109,7 @@ jobs:
       - name: Copy config files to isolated temporary directory
         run: |
           if [ "${{ env.base_dir }}" != "${GITHUB_WORKSPACE}" ]; then
-            mkdir "${{ env.base_dir }}/${{ inputs.config_path }}"
+            mkdir -p "${{ env.base_dir }}/${{ inputs.config_path }}"
             cp -R ${{ inputs.config_path }}/* "${{ env.base_dir }}/${{ inputs.config_path }}/"
           fi
 
@@ -114,11 +120,11 @@ jobs:
           cache_name: cache-zephyr-${{ env.zephyr_version }}-modules
         with:
           path: |
-            ${{ env.base_dir }}/modules/
-            ${{ env.base_dir }}/tools/
-            ${{ env.base_dir }}/zephyr/
-            ${{ env.base_dir }}/bootloader/
-            ${{ env.base_dir }}/zmk/
+            ${{ env.west_working_dir }}/modules/
+            ${{ env.west_working_dir }}/tools/
+            ${{ env.west_working_dir }}/zephyr/
+            ${{ env.west_working_dir }}/bootloader/
+            ${{ env.west_working_dir }}/zmk/
           key: ${{ runner.os }}-build-${{ env.cache_name }}-${{ hashFiles('**/west.yml', '**/build.yaml') }}
           restore-keys: |
             ${{ runner.os }}-build-${{ env.cache_name }}-
@@ -130,22 +136,22 @@ jobs:
         run: west init -l "${{ env.base_dir }}/${{ inputs.config_path }}"
 
       - name: West Update
-        working-directory: ${{ env.base_dir }}
+        working-directory: ${{ env.west_working_dir }}
         run: west update --fetch-opt=--filter=tree:0
 
       - name: Check ZMK revision
-        working-directory: ${{ env.base_dir }}
+        working-directory: ${{ env.west_working_dir }}
         run: |
           zmk_revision=$(west list -f "{revision}" zmk)
           echo "zmk_revision=${zmk_revision}" >> $GITHUB_ENV
           echo "ZMK revision: ${zmk_revision}"
 
       - name: West Zephyr export
-        working-directory: ${{ env.base_dir }}
+        working-directory: ${{ env.west_working_dir }}
         run: west zephyr-export
 
       - name: West Build (${{ env.display_name }})
-        working-directory: ${{ env.base_dir }}
+        working-directory: ${{ env.west_working_dir }}
         shell: sh -x {0}
         run: west build -s zmk/app -d "${{ env.build_dir }}" -b "${{ matrix.board }}" ${{ env.extra_west_args }} -- -DZMK_CONFIG=${{ env.base_dir }}/${{ inputs.config_path }} ${{ env.extra_cmake_args }} ${{ matrix.cmake-args }}
 
@@ -165,13 +171,13 @@ jobs:
           if ! (grep "CONFIG_ZMK_BOARD_COMPAT=y" "${{ env.build_dir }}/zephyr/.config" > /dev/null)
           then
             original_board=$(echo "${{ matrix.board }}" | sed -e 's$/.*$$')
-            west_board=$(west boards --board-root ${{ env.base_dir }}/zmk/app/module --board-root ${{ env.base_dir }}/zmk/app --board "${original_board}")
+            west_board=$(west boards --board-root ${{ env.west_working_dir }}/zmk/app/module --board-root ${{ env.west_working_dir }}/zmk/app --board "${original_board}")
             if [ -z "$west_board" ]; then
               echo "Not found the board listed with west boards. Skipping further checking."
               exit 0
             fi
 
-            west boards --board-root ${{ env.base_dir }}/zmk/app/module --board-root ${{ env.base_dir }}/zmk/app --board "${original_board}" --format "{qualifiers}" | grep "zmk" > /dev/null
+            west boards --board-root ${{ env.west_working_dir }}/zmk/app/module --board-root ${{ env.west_working_dir }}/zmk/app --board "${original_board}" --format "{qualifiers}" | grep "zmk" > /dev/null
             if [ $? -ne 0 ]
             then
               echo "::warning file=build/zephyr/.config,title=Missing ZMK Compat::The selected board does not report explicit ZMK compat. Please verify you've selected the correct board and ZMK variant if one exists"
