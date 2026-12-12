@@ -514,13 +514,13 @@ static void connected(struct bt_conn *conn, uint8_t err) {
 
     if (err) {
         LOG_WRN("Failed to connect to %s (%u)", addr, err);
-        update_advertising();
+        k_work_submit(&update_advertising_work);
         return;
     }
 
     LOG_DBG("Connected %s", addr);
 
-    update_advertising();
+    k_work_submit(&update_advertising_work);
 
     if (is_conn_active_profile(conn)) {
         LOG_DBG("Active profile connected");
@@ -662,7 +662,7 @@ static void auth_pairing_complete(struct bt_conn *conn, bool bonded) {
     }
 
     set_profile_address(active_profile, dst);
-    update_advertising();
+    k_work_submit(&update_advertising_work);
 };
 
 static struct bt_conn_auth_cb zmk_ble_auth_cb_display = {
