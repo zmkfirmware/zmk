@@ -8,6 +8,10 @@ on:
         default: "build.yaml"
         required: false
         type: string
+      # The West workspace is created in the parent directory of `config_path`.
+      # A module nested in a subdirectory (e.g.,
+      # `dot_config/zmk/zephyr/module.yml` with `config_path:
+      # dot_config/zmk/config`) is not supported.
       config_path:
         description: "Path to the config directory"
         default: "config"
