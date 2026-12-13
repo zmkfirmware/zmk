@@ -22,7 +22,7 @@ Definition file: [zmk/app/src/studio/Kconfig](https://github.com/zmkfirmware/zmk
 | Config                                    | Type | Description                                                                         | Default |
 | ----------------------------------------- | ---- | ----------------------------------------------------------------------------------- | ------- |
 | `CONFIG_ZMK_STUDIO_LOCKING`               | bool | Enable/disable locking for ZMK Studio                                               | y       |
-| `CONFIG_ZMK_STUDIO_LOCK_IDLE_TIMEOUT_SEC` | int  | Seconds of inactivity in ZMK Studio before automatically locking                    | 500     |
+| `CONFIG_ZMK_STUDIO_LOCK_IDLE_TIMEOUT_SEC` | int  | Seconds of inactivity in ZMK Studio before automatically locking                    | 600     |
 | `CONFIG_ZMK_STUDIO_LOCK_ON_DISCONNECT`    | bool | Whether to automatically lock again whenever ZMK Studio disconnects from the device | y       |
 
 ### Transport/Protocol Details
