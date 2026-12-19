@@ -219,6 +219,9 @@ int release_peripheral_slot(int index) {
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
     slot->update_hid_indicators = 0;
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    slot->batt_lvl_subscribe_params.value_handle = 0;
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 
     return 0;
 }
@@ -956,9 +959,15 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
 
     LOG_DBG("Disconnected: %s (reason %d)", addr, reason);
 
+    int slot_idx = peripheral_slot_index_for_conn(conn);
+    if (slot_idx < 0) {
+        // Not a split peripheral (e.g. host BLE link disconnected); ignore.
+        return;
+    }
+
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
     struct peripheral_event_wrapper ev = {
-        .source = peripheral_slot_index_for_conn(conn),
+        .source = slot_idx,
         .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
                   .data = {.battery_event = {
                                .level = 0,
@@ -972,7 +981,7 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
     release_peripheral_input_subs(conn);
 #endif
 
-    err = release_peripheral_slot_for_conn(conn);
+    err = release_peripheral_slot(slot_idx);
 
     if (err < 0) {
         LOG_WRN("Failed to release peripheral slot (%d)", err);
