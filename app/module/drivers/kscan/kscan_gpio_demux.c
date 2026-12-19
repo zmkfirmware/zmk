@@ -94,7 +94,9 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
                 if (pressed != data->matrix_state[r][c]) {                                         \
                     LOG_DBG("Sending event at %d,%d state %s", r, c, (pressed ? "on" : "off"));    \
                     data->matrix_state[r][c] = pressed;                                            \
-                    data->callback(dev, r, c, pressed);                                            \
+                    if (data->callback) {                                                          \
+                        data->callback(dev, r, c, pressed);                                        \
+                    }                                                                              \
                 }                                                                                  \
             }                                                                                      \
         }                                                                                          \

@@ -287,7 +287,9 @@ static int kscan_charlieplex_read(const struct device *dev) {
                 const bool pressed = zmk_debounce_is_pressed(state);
 
                 LOG_DBG("Sending event at %i,%i state %s", row, col, pressed ? "on" : "off");
-                data->callback(dev, row, col, pressed);
+                if (data->callback) {
+                    data->callback(dev, row, col, pressed);
+                }
             }
             continue_scan = continue_scan || zmk_debounce_is_active(state);
         }

@@ -363,6 +363,7 @@ int zmk_physical_layouts_select_layout(const struct zmk_physical_layout *dest_la
     active = dest_layout;
 
     if (active->kscan) {
+        kscan_config(active->kscan, zmk_physical_layout_kscan_callback);
 #if IS_ENABLED(CONFIG_PM_DEVICE_RUNTIME)
         int err = pm_device_runtime_get(active->kscan);
         if (err < 0) {
@@ -372,7 +373,6 @@ int zmk_physical_layouts_select_layout(const struct zmk_physical_layout *dest_la
 #elif IS_ENABLED(CONFIG_PM_DEVICE)
         pm_device_action_run(active->kscan, PM_DEVICE_ACTION_RESUME);
 #endif
-        kscan_config(active->kscan, zmk_physical_layout_kscan_callback);
         kscan_enable_callback(active->kscan);
     }
 

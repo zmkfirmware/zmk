@@ -106,6 +106,7 @@ static int ksbb_enable(const struct device *dev) {
     const struct ksbb_config *config = dev->config;
     data->enabled = true;
 
+    kscan_config(config->kscan, &ksbb_inner_kscan_callback);
 #if IS_ENABLED(CONFIG_PM_DEVICE_RUNTIME)
     if (!pm_device_runtime_is_enabled(dev) && pm_device_runtime_is_enabled(config->kscan)) {
         pm_device_runtime_get(config->kscan);
@@ -117,7 +118,6 @@ static int ksbb_enable(const struct device *dev) {
     pm_device_action_run(config->kscan, PM_DEVICE_ACTION_RESUME);
 #endif // IS_ENABLED(CONFIG_PM_DEVICE)
 
-    kscan_config(config->kscan, &ksbb_inner_kscan_callback);
     kscan_enable_callback(config->kscan);
 
     return 0;

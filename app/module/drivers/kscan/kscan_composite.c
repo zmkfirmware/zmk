@@ -110,8 +110,10 @@ static void kscan_composite_child_callback(const struct device *child_dev, uint3
                 continue;
             }
 
-            data->callback(dev, row + child_cfg->row_offset, column + child_cfg->column_offset,
-                           pressed);
+            if (data->callback) {
+                data->callback(dev, row + child_cfg->row_offset, column + child_cfg->column_offset,
+                               pressed);
+            }
         }
     }
 }
