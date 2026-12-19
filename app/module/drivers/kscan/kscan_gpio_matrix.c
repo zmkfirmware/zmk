@@ -271,7 +271,9 @@ static int kscan_matrix_read(const struct device *dev) {
                 const bool pressed = zmk_debounce_is_pressed(state);
 
                 LOG_DBG("Sending event at %i,%i state %s", r, c, pressed ? "on" : "off");
-                data->callback(dev, r, c, pressed);
+                if (data->callback) {
+                    data->callback(dev, r, c, pressed);
+                }
             }
 
             continue_scan = continue_scan || zmk_debounce_is_active(state);
