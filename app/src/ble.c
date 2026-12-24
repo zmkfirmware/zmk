@@ -59,6 +59,8 @@ enum advertising_type {
     BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_NAME | BT_LE_ADV_OPT_FORCE_NAME_IN_AD,  \
                     BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2, NULL)
 
+// profiles is empty on a split central whose peripherals take every bond, and active_profile is
+// restored from settings unchecked, so each use of profiles checks its index first.
 static struct zmk_ble_profile profiles[ZMK_BLE_PROFILE_COUNT];
 static uint8_t active_profile;
 
@@ -84,6 +86,10 @@ static bt_addr_le_t peripheral_addrs[ZMK_SPLIT_BLE_PERIPHERAL_COUNT];
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) */
 
 static void raise_profile_changed_event(void) {
+    if (active_profile >= ZMK_BLE_PROFILE_COUNT) {
+        return;
+    }
+
     raise_zmk_ble_active_profile_changed((struct zmk_ble_active_profile_changed){
         .index = active_profile, .profile = &profiles[active_profile]});
 }
@@ -106,6 +112,10 @@ bool zmk_ble_profile_is_open(uint8_t index) {
 void set_profile_address(uint8_t index, const bt_addr_le_t *addr) {
     char setting_name[17];
     char addr_str[BT_ADDR_LE_STR_LEN];
+
+    if (index >= ZMK_BLE_PROFILE_COUNT) {
+        return;
+    }
 
     bt_addr_le_to_str(addr, addr_str, sizeof(addr_str));
 
@@ -224,6 +234,10 @@ static void update_advertising_callback(struct k_work *work) { update_advertisin
 K_WORK_DEFINE(update_advertising_work, update_advertising_callback);
 
 static void clear_profile_bond(uint8_t profile) {
+    if (profile >= ZMK_BLE_PROFILE_COUNT) {
+        return;
+    }
+
     if (bt_addr_le_cmp(&profiles[profile].peer, BT_ADDR_LE_ANY)) {
         bt_unpair(BT_ID_DEFAULT, &profiles[profile].peer);
         set_profile_address(profile, BT_ADDR_LE_ANY);
@@ -306,13 +320,21 @@ int zmk_ble_prof_select(uint8_t index) {
 
 int zmk_ble_prof_next(void) {
     LOG_DBG("");
+#if ZMK_BLE_PROFILE_COUNT > 0
     return zmk_ble_prof_select((active_profile + 1) % ZMK_BLE_PROFILE_COUNT);
+#else
+    return -ERANGE;
+#endif
 };
 
 int zmk_ble_prof_prev(void) {
     LOG_DBG("");
+#if ZMK_BLE_PROFILE_COUNT > 0
     return zmk_ble_prof_select((active_profile + ZMK_BLE_PROFILE_COUNT - 1) %
                                ZMK_BLE_PROFILE_COUNT);
+#else
+    return -ERANGE;
+#endif
 };
 
 int zmk_ble_prof_disconnect(uint8_t index) {
@@ -336,13 +358,15 @@ int zmk_ble_prof_disconnect(uint8_t index) {
     return result;
 }
 
-bt_addr_le_t *zmk_ble_active_profile_addr(void) { return &profiles[active_profile].peer; }
+bt_addr_le_t *zmk_ble_active_profile_addr(void) { return zmk_ble_profile_address(active_profile); }
 
 struct bt_conn *zmk_ble_active_profile_conn(void) {
     struct bt_conn *conn;
     bt_addr_le_t *addr = zmk_ble_active_profile_addr();
 
-    if (!bt_addr_le_cmp(addr, BT_ADDR_LE_ANY)) {
+    // Without the index check, the lookup would get BT_ADDR_LE_NONE and return the connection
+    // object that the host keeps under that address while it advertises as connectable.
+    if (active_profile >= ZMK_BLE_PROFILE_COUNT || !bt_addr_le_cmp(addr, BT_ADDR_LE_ANY)) {
         LOG_WRN("Not sending, no active address for current profile");
         return NULL;
     } else if ((conn = bt_conn_lookup_addr_le(BT_ID_DEFAULT, addr)) == NULL) {
@@ -353,7 +377,12 @@ struct bt_conn *zmk_ble_active_profile_conn(void) {
     return conn;
 }
 
-char *zmk_ble_active_profile_name(void) { return profiles[active_profile].name; }
+char *zmk_ble_active_profile_name(void) {
+    if (active_profile >= ZMK_BLE_PROFILE_COUNT) {
+        return NULL;
+    }
+    return profiles[active_profile].name;
+}
 
 int zmk_ble_set_device_name(char *name) {
     // Copy new name to advertising parameters
@@ -494,7 +523,7 @@ static struct settings_handler profiles_handler = {
 #endif /* IS_ENABLED(CONFIG_SETTINGS) */
 
 static bool is_conn_active_profile(const struct bt_conn *conn) {
-    return bt_addr_le_cmp(bt_conn_get_dst(conn), &profiles[active_profile].peer) == 0;
+    return bt_addr_le_cmp(bt_conn_get_dst(conn), zmk_ble_active_profile_addr()) == 0;
 }
 
 static void connected(struct bt_conn *conn, uint8_t err) {
