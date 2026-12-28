@@ -37,7 +37,7 @@ int zmk_led_map_show_setting_keys(uint64_t keys);
  * now (e.g. switching to USB output with no USB host connected). */
 int zmk_led_map_show_denied(void);
 
-/* Call after a key press selected a BLE profile. While the output is on USB,
+/* Call after a key press selected or cleared a BLE profile. While the output is on USB,
  * shows the USB green on the indicator LEDs and flashes the profile's key;
  * does nothing on BLE, where the profile change shows itself. */
 int zmk_led_map_show_profile_selected(void);

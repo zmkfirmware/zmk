@@ -170,6 +170,9 @@ static const char *setting_label(uint32_t cmd) {
     case LED_MAP_SUB_EFF_CMD:
     case LED_MAP_SUB_EFR_CMD:
         return "SEF"; /* sub-effect */
+    case LED_MAP_IDLE_UP_CMD:
+    case LED_MAP_IDLE_DN_CMD:
+        return "ID"; /* idle timeout */
     default:
         return NULL;
     }

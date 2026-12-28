@@ -13,6 +13,7 @@
 #include <zephyr/drivers/led_strip.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/random/random.h>
 #include <zephyr/settings/settings.h>
 
 #include <zmk/event_manager.h>
@@ -151,9 +152,8 @@ static inline bool flick_phase_on(int64_t t) {
     return (t % CONFIG_ZMK_LED_MAP_BAT_FLICK_PERIOD) < (CONFIG_ZMK_LED_MAP_BAT_FLICK_PERIOD / 2);
 }
 
-/* BLE status hues used by the per-key profile overlay. (The dedicated BT
- * LED's per-profile palette is a separate table, bt_hues[].) */
-#define BT_HUE_CONNECTED 180 /* cyan */
+/* BLE status hues used by the per-key profile overlay. */
+#define BT_HUE_CONNECTED 165 /* greenish cyan, still distinct from the USB green */
 #define BT_HUE_OPEN 240      /* blue */
 #define BT_HUE_AWAY 40       /* amber: paired, but the device is not connected */
 
@@ -202,24 +202,20 @@ static int64_t starry_next_trigger;
 
 /* Indicator cached state */
 static struct {
-    uint8_t hid_indicators; /* zmk_hid_indicators_t for the current endpoint */
-    uint8_t bt_profile_index;
-    bool bt_connected;
+    uint8_t hid_indicators;   /* zmk_hid_indicators_t for the current endpoint */
     int64_t bt_changed_at;    /* timestamp of last BT profile change */
     int64_t bat_requested_at; /* timestamp of last battery display request */
     int64_t denied_at;        /* timestamp of last refused key press */
     int64_t bt_on_wire_at;    /* timestamp of last BLE profile key press while on USB */
     int64_t usb_connected_at; /* timestamp of USB connection */
-    int64_t adjust_at;        /* timestamp of last per-key adjustment */
-    uint16_t adjust_hue;      /* colour shown by the adjustment indicator */
     uint8_t active_layer;
 } indicator_cache;
 
 /* Per-key BLE-profile status overlay: shows the active profile's connection
  * state on its own top-row key (profile 0 -> leftmost key, 1 -> next, ...).
- * Blue flashing = open (never bonded, free to pair a new device); cyan
- * 3 flashes = just connected. Live BLE state is queried at render time; the
- * only cached state is the end of the cyan "just connected" window. */
+ * Blue flashing = open (never bonded, free to pair a new device); amber
+ * flashing = paired but not connected; cyan 3 flashes = just connected. Live BLE state is queried
+ * at render time; the only cached state is the end of the cyan "just connected" window. */
 static int64_t bt_overlay_connected_until;
 
 /* Setting feedback: while a setting is being changed, the letter keys that
@@ -237,6 +233,7 @@ enum setting_row {
     SETTING_ROW_BRT,
     SETTING_ROW_SPD,
     SETTING_ROW_SUB_EFFECT,
+    SETTING_ROW_IDLE,
 };
 static int64_t setting_keys_at; /* 0 = never */
 static uint64_t setting_keys;   /* bit i = key i is a letter of its name */
@@ -499,25 +496,27 @@ static void per_key_effect_reactive_fade_solid(void) {
 
 static void per_key_effect_starry(void) {
     /* Light a random dark key with a random colour every 200-900 ms at the
-     * default speed (3); higher speeds light stars more often. */
+     * default speed (3); higher speeds light stars more often. Uses the random
+     * generator because the 32 kHz cycle counter reads the same several times
+     * in a row, which ties the key, colour and retries together. */
     int64_t now = k_uptime_get();
     if (now >= starry_next_trigger) {
         /* Only start a star on a dark key so a lit one never restarts
          * mid-twinkle; on a busy board give up after a few tries. */
         for (int tries = 0; tries < 4; tries++) {
-            int idx = k_cycle_get_32() % PER_KEY_COUNT;
+            int idx = sys_rand32_get() % PER_KEY_COUNT;
             if (key_states[idx].fade_in_ticks || key_states[idx].hold_ticks ||
                 key_states[idx].brightness) {
                 continue;
             }
-            key_states[idx].hue = (uint16_t)(k_cycle_get_32() % HUE_MAX);
+            key_states[idx].hue = (uint16_t)(sys_rand32_get() % HUE_MAX);
             key_states[idx].fade_in_ticks = STARRY_FADE_IN_TICKS;
-            key_states[idx].hold_ticks = 20 + (k_cycle_get_32() % 41); /* 1-3s */
+            key_states[idx].hold_ticks = 20 + (sys_rand32_get() % 41); /* 1-3s */
             key_states[idx].brightness = STARRY_FADE_OUT_TICKS; /* preload fade-out counter */
             break;
         }
         starry_next_trigger =
-            now + (200 + (k_cycle_get_32() % 701)) * 3 / MAX(lm_state.animation_speed, 1);
+            now + (200 + (sys_rand32_get() % 701)) * 3 / MAX(lm_state.animation_speed, 1);
     }
 
     /* Render and advance phases: fade in → hold → fade out (all linear) */
@@ -635,12 +634,29 @@ static void per_key_effect_ripple(void) {
     }
 }
 
+/* Waves repeat after this many steps: a multiple of the full circle and of the
+ * round trip through every narrower colour band (cool 2 x 120, warm 2 x 60). */
+#define WAVE_CYCLE_STEPS (2 * HUE_MAX)
+
+/* Hue of a wave at `offset` along it. The full-circle wave wraps around; the
+ * cool and warm ones move back and forth so they stay within their colours. */
+static uint16_t wave_hue(uint16_t hue_start, uint16_t hue_range, uint16_t offset, int dir) {
+    int pos = offset + WAVE_CYCLE_STEPS + dir * pk_animation_step;
+
+    if (hue_range < HUE_MAX - 1) {
+        pos %= 2 * hue_range;
+        if (pos > hue_range) {
+            pos = 2 * hue_range - pos;
+        }
+    }
+    return (hue_start + pos) % HUE_MAX;
+}
+
 static void per_key_effect_row_wave(uint16_t hue_start, uint16_t hue_range, int dir) {
     int key_idx = 0;
     for (int row = 0; row < PER_KEY_ROW_COUNT; row++) {
-        uint16_t hue = (hue_start + (uint16_t)row * hue_range / (PER_KEY_ROW_COUNT - 1) + HUE_MAX +
-                        dir * pk_animation_step) %
-                       HUE_MAX;
+        uint16_t hue =
+            wave_hue(hue_start, hue_range, row * hue_range / (PER_KEY_ROW_COUNT - 1), dir);
         struct zmk_led_hsb hsb = {
             .h = hue,
             .s = lm_state.color.s,
@@ -657,14 +673,13 @@ static void per_key_effect_row_wave(uint16_t hue_start, uint16_t hue_range, int 
     }
 
     pk_animation_step += lm_state.animation_speed;
-    pk_animation_step = pk_animation_step % HUE_MAX;
+    pk_animation_step = pk_animation_step % WAVE_CYCLE_STEPS;
 }
 
 static void per_key_effect_col_wave(uint16_t hue_start, uint16_t hue_range, int dir) {
     for (int i = 0; i < PER_KEY_COUNT; i++) {
-        uint16_t hue = (hue_start + (uint16_t)per_key_col[i] * hue_range / (PER_KEY_COL_MAX - 1) +
-                        HUE_MAX + dir * pk_animation_step) %
-                       HUE_MAX;
+        uint16_t hue =
+            wave_hue(hue_start, hue_range, per_key_col[i] * hue_range / (PER_KEY_COL_MAX - 1), dir);
         struct zmk_led_hsb hsb = {
             .h = hue,
             .s = lm_state.color.s,
@@ -677,7 +692,7 @@ static void per_key_effect_col_wave(uint16_t hue_start, uint16_t hue_range, int 
     }
 
     pk_animation_step += lm_state.animation_speed;
-    pk_animation_step = pk_animation_step % HUE_MAX;
+    pk_animation_step = pk_animation_step % WAVE_CYCLE_STEPS;
 }
 
 /* Effects that only light up in response to key presses. */
@@ -1035,7 +1050,8 @@ static void render_sub_effect_row(int64_t elapsed, uint8_t pct) {
 }
 
 /* Top row: hue and saturation fill it with the chosen colour, brightness is a
- * bar in that colour, speed a white bar, and a sub-effect shows its colours.
+ * bar in that colour, speed and idle timeout are white bars, and a sub-effect
+ * shows its colours.
  * Blinks twice when the setting can't go any further. */
 static void render_setting_row(void) {
     if (!setting_row_active()) {
@@ -1060,6 +1076,11 @@ static void render_setting_row(void) {
         break;
     case SETTING_ROW_SPD:
         half_keys = setting_bar_half_keys(lm_state.animation_speed, 1, SPEED_MAX);
+        sat = 0;
+        break;
+    case SETTING_ROW_IDLE:
+        half_keys = setting_bar_half_keys(lm_state.idle_timeout_ms, IDLE_TIMEOUT_MIN_MS,
+                                          IDLE_TIMEOUT_MAX_MS);
         sat = 0;
         break;
     default:
@@ -1097,30 +1118,24 @@ static void setting_row_show(enum setting_row setting, bool at_limit) {
  * effect. Row width comes from the board LED-map header. */
 #define BT_STATUS_ROW_KEYS (per_key_row_sizes[0])
 
-/* How long BT status feedback runs after a profile change: 3 blink periods.
- * Shared by the overlay's cyan window and the dedicated BT LED's solid
- * window so the two indicators start and stop together. */
+/* Length of the "just connected" and on-wire feedback: 3 blink periods. */
 #define BT_STATUS_FEEDBACK_MS (3 * CONFIG_ZMK_LED_MAP_BAT_FLICK_PERIOD)
 
-/* True while the per-key BLE profile status is being shown (blue "ready to
- * connect", or the cyan just-connected 3-flash). Used to blank the top row,
- * to suppress the dedicated BT status LED (redundant), and to keep the render
- * timer alive via led_map_check_timer(). Gated like the dedicated BT LED
- * (only after a profile change, not on USB) but deliberately NOT on the
- * per-key/indicator toggles: BLE status lights up even on a dark board. */
+/* True while the top row shows the BLE profile status: the cyan "just
+ * connected" window, or for as long as the profile is not connected. The top
+ * row is blanked and the indicator LEDs stay dark meanwhile, and the render
+ * timer is kept alive via led_map_check_timer(). Only after a profile change
+ * and not on USB, but deliberately NOT gated on the per-key/indicator toggles:
+ * BLE status lights up even on a dark board. */
 static bool bt_profile_overlay_active(void) {
 #if IS_ENABLED(CONFIG_ZMK_BLE)
     if (indicator_cache.bt_changed_at <= 0 ||
         zmk_endpoint_get_selected().transport == ZMK_TRANSPORT_USB) {
         return false;
     }
-    if (bt_overlay_connected_until > k_uptime_get()) {
-        return true; /* cyan just-connected window */
-    }
-    /* Blue: the active profile is open (never bonded) and waiting for a new
-     * device. Queried live so state restored by settings load after init, or
-     * changed without an event, is never stale. */
-    return zmk_ble_active_profile_is_open() && !zmk_ble_active_profile_is_connected();
+    /* Queried live so state restored by settings load after init, or changed
+     * without an event, is never stale. */
+    return bt_overlay_connected_until > k_uptime_get() || !zmk_ble_active_profile_is_connected();
 #else
     return false;
 #endif
@@ -1139,8 +1154,9 @@ static bool bt_on_wire_active(void) {
 /* Overlay the active BLE profile's status onto its top-row key:
  *   - cyan, 3 flashes  : the profile just connected (after switching to it)
  *   - blue, flashing   : the profile is open / ready to pair a new device
- *   - amber            : paired but not connected (only shown while on USB;
- *                        on BLE the dedicated BT LED flicks for this)
+ *   - amber, flashing  : paired but not connected
+ * On USB each of these is 3 flashes; on BLE blue and amber last until the
+ * device connects or the keyboard goes idle.
  * Only the active profile's key is shown. Profile index maps directly to key
  * position (0 = leftmost top-row key). */
 static void render_bt_profile_overlay(void) {
@@ -1148,6 +1164,9 @@ static void render_bt_profile_overlay(void) {
     bool on_wire = bt_on_wire_active();
     if (!on_wire && !bt_profile_overlay_active()) {
         return; /* no status to show; per-key effect runs normally */
+    }
+    if (!on_wire && setting_row_active() && setting_row_at > indicator_cache.bt_changed_at) {
+        return; /* waiting for a device must not hide a setting changed since */
     }
 
     /* Blank the whole top row while showing status so the flash reads cleanly
@@ -1174,14 +1193,9 @@ static void render_bt_profile_overlay(void) {
     int64_t now = k_uptime_get();
     int64_t start = on_wire ? indicator_cache.bt_on_wire_at : indicator_cache.bt_changed_at;
     if (flick_phase_on(now - start)) {
-        uint16_t hue;
-        if (on_wire) {
-            hue = zmk_ble_active_profile_is_connected() ? BT_HUE_CONNECTED
-                  : zmk_ble_active_profile_is_open()    ? BT_HUE_OPEN
-                                                        : BT_HUE_AWAY;
-        } else {
-            hue = (bt_overlay_connected_until > now) ? BT_HUE_CONNECTED : BT_HUE_OPEN;
-        }
+        uint16_t hue = zmk_ble_active_profile_is_connected() ? BT_HUE_CONNECTED
+                       : zmk_ble_active_profile_is_open()    ? BT_HUE_OPEN
+                                                             : BT_HUE_AWAY;
         struct zmk_led_hsb hsb = {.h = hue, .s = SAT_MAX, .b = CONFIG_ZMK_LED_MAP_PER_KEY_BRT_MAX};
         pixels[led_idx] = hsb_to_rgb(hsb);
     }
@@ -1190,10 +1204,10 @@ static void render_bt_profile_overlay(void) {
 
 /* --- Indicator rendering --- */
 
-/* "Can't do that" feedback for a key press that was refused: switching to USB
- * with no USB host connected, or lock mode while USB powered. All three indicator LEDs blink red 3
- * times. The period is a multiple of twice the 50 ms frame time so every blink has the same length.
- */
+/* "Can't do that" feedback for a refused key press: switching to USB with no
+ * USB host connected, or lock mode while USB powered. All three indicator LEDs
+ * blink red 3 times. The period is a multiple of twice the 50 ms frame time so
+ * every blink has the same length. */
 #define DENIED_PERIOD_MS 400
 #define DENIED_MS (3 * DENIED_PERIOD_MS)
 
@@ -1305,8 +1319,9 @@ static void render_indicator_leds(void) {
 
     /* Everything below is ambient indicator state governed by the
      * indicators toggle. The battery display above is an explicit request
-     * (key press or low-battery warning) and shows regardless. */
-    if (!lm_state.indicators_on) {
+     * (key press or low-battery warning) and shows regardless. The indicator
+     * LEDs also stay dark while the top row shows the BLE profile status. */
+    if (!lm_state.indicators_on || bt_profile_overlay_active()) {
         return;
     }
 
@@ -1347,24 +1362,16 @@ static void render_indicator_leds(void) {
         }
     }
 
-    /* Normal indicator rendering (caps lock / adjustment, num lock, scroll
-     * lock, BT, layer) */
+    /* Normal indicator rendering (caps lock, num lock, scroll lock, layer) */
 
 #if CAPS_LED_INDEX >= 0
-    {
-        int64_t adj_elapsed = k_uptime_get() - indicator_cache.adjust_at;
-        if (indicator_cache.adjust_at > 0 && adj_elapsed < 1000) {
-            /* Adjustment indicator: a red (min) to purple (max) level gauge */
-            struct zmk_led_hsb hsb = {.h = indicator_cache.adjust_hue, .s = SAT_MAX, .b = BRT_MAX};
-            pixels[CAPS_LED_INDEX] = INDICATOR_SCALE_RGB(hsb_to_rgb(hsb));
-        } else if (lock_indicator_on(HID_INDICATOR_CAPS_LOCK)) {
-            struct led_rgb color = {
-                .r = CONFIG_ZMK_LED_MAP_CAPS_R,
-                .g = CONFIG_ZMK_LED_MAP_CAPS_G,
-                .b = CONFIG_ZMK_LED_MAP_CAPS_B,
-            };
-            pixels[CAPS_LED_INDEX] = INDICATOR_SCALE_RGB(color);
-        }
+    if (lock_indicator_on(HID_INDICATOR_CAPS_LOCK)) {
+        struct led_rgb color = {
+            .r = CONFIG_ZMK_LED_MAP_CAPS_R,
+            .g = CONFIG_ZMK_LED_MAP_CAPS_G,
+            .b = CONFIG_ZMK_LED_MAP_CAPS_B,
+        };
+        pixels[CAPS_LED_INDEX] = INDICATOR_SCALE_RGB(color);
     }
 #endif
 
@@ -1387,36 +1394,6 @@ static void render_indicator_leds(void) {
             .b = CONFIG_ZMK_LED_MAP_SCROLL_B,
         };
         pixels[SCROLL_LED_INDEX] = INDICATOR_SCALE_RGB(color);
-    }
-#endif
-
-#if BT_LED_INDEX >= 0
-    {
-        /* BT indicator: only active on boot or profile switch, not on USB.
-         * Connected: solid for the shared feedback window, then off.
-         * Not connected: flick until idle timeout.
-         * Suppressed while the per-key profile overlay is showing (redundant).
-         * The solid window matches the overlay's cyan window so the LED does
-         * not pop back on after the overlay's flashes end. */
-        if (indicator_cache.bt_changed_at > 0 &&
-            zmk_endpoint_get_selected().transport != ZMK_TRANSPORT_USB &&
-            !bt_profile_overlay_active()) {
-            /* Per-profile palette: blue, green, red, yellow, magenta.
-             * One entry per profile (ZMK_BLE_PROFILE_COUNT = 5 here). */
-            static const uint16_t bt_hues[] = {240, 120, 0, 60, 300};
-            uint8_t idx = indicator_cache.bt_profile_index % ARRAY_SIZE(bt_hues);
-            struct zmk_led_hsb hsb = {.h = bt_hues[idx], .s = SAT_MAX, .b = BRT_MAX};
-            struct led_rgb color = hsb_to_rgb(hsb);
-
-            if (indicator_cache.bt_connected) {
-                int64_t elapsed = k_uptime_get() - indicator_cache.bt_changed_at;
-                if (elapsed < BT_STATUS_FEEDBACK_MS) {
-                    pixels[BT_LED_INDEX] = INDICATOR_SCALE_RGB(color);
-                }
-            } else if (flick_phase_on(k_uptime_get())) {
-                pixels[BT_LED_INDEX] = INDICATOR_SCALE_RGB(color);
-            }
-        }
     }
 #endif
 
@@ -1738,22 +1715,19 @@ static void led_map_handle_battery_level(uint8_t soc) {
 #endif
 
 #if IS_ENABLED(CONFIG_ZMK_BLE)
-/* Show the BLE status feedback for `index`: the dedicated BT LED in the
- * profile's colour plus the top-row profile overlay. Used on a profile event
+/* Show the active BLE profile's status on the top row. Used on a profile event
  * and when the output switches from USB to BLE. */
-static void bt_status_feedback_start(uint8_t index) {
-    indicator_cache.bt_profile_index = index;
-    indicator_cache.bt_connected = zmk_ble_active_profile_is_connected();
+static void bt_status_feedback_start(void) {
     indicator_cache.bt_changed_at = k_uptime_get();
 
     /* Per-key profile overlay: (re)start the cyan "connected" window on
      * any profile event while connected — a switch, a fresh connect, or a
-     * same-profile re-select (feedback replay). The blue "open" state
-     * needs no bookkeeping here (queried live at render time). Anchored
+     * same-profile re-select (feedback replay). The blue and amber states
+     * need no bookkeeping here (queried live at render time). Anchored
      * to bt_changed_at, which also anchors the blink phase. */
-    if (indicator_cache.bt_connected) {
-        bt_overlay_connected_until = indicator_cache.bt_changed_at + BT_STATUS_FEEDBACK_MS;
-    }
+    bt_overlay_connected_until = zmk_ble_active_profile_is_connected()
+                                     ? indicator_cache.bt_changed_at + BT_STATUS_FEEDBACK_MS
+                                     : 0;
     /* The status may need to display while all other LED sources are off:
      * start the render timer if the overlay is now active. */
     led_map_request_timer_check();
@@ -1802,9 +1776,8 @@ static int led_map_event_listener(const zmk_event_t *eh) {
 #endif
 
 #if IS_ENABLED(CONFIG_ZMK_BLE)
-    const struct zmk_ble_active_profile_changed *bt_ev = as_zmk_ble_active_profile_changed(eh);
-    if (bt_ev != NULL) {
-        bt_status_feedback_start(bt_ev->index);
+    if (as_zmk_ble_active_profile_changed(eh) != NULL) {
+        bt_status_feedback_start();
         return ZMK_EV_EVENT_BUBBLE;
     }
 #endif
@@ -1843,7 +1816,7 @@ static int led_map_event_listener(const zmk_event_t *eh) {
 #if IS_ENABLED(CONFIG_ZMK_BLE)
             else if (transport == ZMK_TRANSPORT_BLE) {
                 indicator_cache.usb_connected_at = 0; /* cut a running USB sweep */
-                bt_status_feedback_start(ep_ev->endpoint.ble.profile_index);
+                bt_status_feedback_start();
             }
 #endif
             last_transport = transport;
@@ -1853,8 +1826,8 @@ static int led_map_event_listener(const zmk_event_t *eh) {
 
     /* Raw USB state: the connect sweep is driven by the output switching to
      * USB (above), not by these events, which also fire on every host
-     * suspend/resume. Unplugging still shows the BT status (not-connected
-     * flicks if no BLE host takes over). */
+     * suspend/resume. Unplugging still shows the BLE status (amber or
+     * blue on the top row if no BLE host takes over). */
     const struct zmk_usb_conn_state_changed *usb_ev = as_zmk_usb_conn_state_changed(eh);
     if (usb_ev != NULL) {
         if (usb_ev->conn_state == ZMK_USB_CONN_NONE) {
@@ -1945,7 +1918,7 @@ static struct k_work_delayable led_map_save_work;
 
 static int led_map_save_state(void) {
     /* Every setting change comes through here; it may need to be shown
-     * (adjustment indicator, new effect), so end any dark pause. */
+     * (setting feedback, new effect), so end any dark pause. */
     led_map_request_timer_check();
 #if IS_ENABLED(CONFIG_SETTINGS)
     int ret = k_work_reschedule(&led_map_save_work, K_MSEC(CONFIG_ZMK_SETTINGS_SAVE_DEBOUNCE));
@@ -2035,12 +2008,6 @@ int zmk_led_map_cycle_sub_effect(int direction) {
     return zmk_led_map_select_effect(group[idx]);
 }
 
-/* Idle timeout feedback on the caps LED: a red (0) to purple (100) gauge. */
-static void led_map_show_adjust(uint8_t level) {
-    indicator_cache.adjust_at = k_uptime_get();
-    indicator_cache.adjust_hue = (uint16_t)((uint32_t)level * 280 / 100);
-}
-
 int zmk_led_map_change_hue(int direction) {
     int h = (int)lm_state.color.h + HUE_MAX + (direction * CONFIG_ZMK_RGB_UNDERGLOW_HUE_STEP);
     lm_state.color.h = h % HUE_MAX;
@@ -2077,14 +2044,10 @@ int zmk_led_map_change_spd(int direction) {
 
 int zmk_led_map_change_idle_timeout(int direction) {
     int32_t t = (int32_t)lm_state.idle_timeout_ms + (direction * IDLE_TIMEOUT_STEP_MS);
+    setting_row_show(SETTING_ROW_IDLE, t < IDLE_TIMEOUT_MIN_MS || t > IDLE_TIMEOUT_MAX_MS);
     t = CLAMP(t, IDLE_TIMEOUT_MIN_MS, IDLE_TIMEOUT_MAX_MS);
     lm_state.idle_timeout_ms = (uint32_t)t;
     zmk_activity_set_idle_timeout(lm_state.idle_timeout_ms);
-
-    /* Map current level to 0-100 for the red->purple adjustment indicator. */
-    uint8_t level =
-        (uint8_t)((t - IDLE_TIMEOUT_MIN_MS) * 100 / (IDLE_TIMEOUT_MAX_MS - IDLE_TIMEOUT_MIN_MS));
-    led_map_show_adjust(level);
     return led_map_save_state();
 }
 
@@ -2164,11 +2127,8 @@ static int led_map_init(void) {
 #endif
 
 #if IS_ENABLED(CONFIG_ZMK_BLE)
-    /* Note: this runs before settings_load() restores bonds, so these reads
-     * see pre-restore state; the overlay avoids the problem by querying live
-     * BLE state at render time. */
-    indicator_cache.bt_profile_index = zmk_ble_active_profile_index();
-    indicator_cache.bt_connected = zmk_ble_active_profile_is_connected();
+    /* Show the BLE status from boot. Bonds are only restored later, by
+     * settings_load(), so the overlay queries live BLE state at render time. */
     indicator_cache.bt_changed_at = k_uptime_get();
 #endif
 

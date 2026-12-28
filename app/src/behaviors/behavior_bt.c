@@ -91,7 +91,7 @@ static const struct behavior_parameter_metadata metadata = {
 
 #endif // IS_ENABLED(CONFIG_ZMK_BEHAVIOR_METADATA)
 
-/* Feedback for a profile picked with a key press. */
+/* Feedback for a profile picked or cleared with a key press. */
 static int profile_selected(int err) {
 #if IS_ENABLED(CONFIG_ZMK_LED_MAP)
     if (err >= 0) {
@@ -106,7 +106,7 @@ static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
     switch (binding->param1) {
     case BT_CLR_CMD:
         zmk_ble_clear_bonds();
-        return 0;
+        return profile_selected(0); /* now open: show it like a new selection */
     case BT_NXT_CMD:
         return profile_selected(zmk_ble_prof_next());
     case BT_PRV_CMD:
