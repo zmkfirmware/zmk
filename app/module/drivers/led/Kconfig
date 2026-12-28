@@ -52,6 +52,16 @@ config ZMK_LED_MAP_DARK_PAUSE
       the next key press or status change. Has no effect on time-animated
       effects or while USB powered.
 
+config ZMK_LED_MAP_IDLE_FADE_MS
+    int "Fade-out time when going idle, in ms (0 = cut immediately)"
+    range 0 5000
+    default 1000
+    help
+      When the keyboard goes idle on battery, fade the LEDs out over this
+      time before the rail is switched off, instead of cutting them. Waking
+      up fades them back in over a short fixed time. Not applied while USB
+      powered (the LEDs stay on then).
+
 config ZMK_LED_MAP_LOW_BAT_WARN_LEVEL
     int "Automatic low-battery warning threshold in percent (0 = disabled)"
     range 0 100
