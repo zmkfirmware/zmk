@@ -23,10 +23,7 @@ properties:
       - 16
       - 24
       - 32
-    description: |
-      Number of gpios supported (up to 4 daisy-chained shift registers).
-      Zephyr's GPIO port pin/value masks are 32 bits wide, so pins beyond 31
-      cannot be addressed through the GPIO API.
+    description: Number of gpios supported
 
 gpio-cells:
   - pin
