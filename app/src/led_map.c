@@ -6,6 +6,7 @@
 
 #define DT_DRV_COMPAT zmk_led_map
 
+#include <math.h>
 #include <string.h>
 #include <stdlib.h>
 #include <zephyr/device.h>
@@ -22,6 +23,9 @@
 #include <zmk/keymap.h>
 #include <zmk/rgb_underglow.h>
 #include <zmk/workqueue.h>
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCK_MODE)
+#include <zmk/lock_mode.h>
+#endif
 
 /* HID_INDICATOR_* bitmask values for the host lock states (bit n = LED usage
  * n + 1). Not the HID usage IDs themselves, which only coincide for num/caps. */
@@ -54,6 +58,7 @@ static const struct gpio_dt_spec led_rail_gpios[] = {
 #include <zmk/endpoints.h>
 #include <zmk/events/activity_state_changed.h>
 #include <zmk/events/usb_conn_state_changed.h>
+#include <zmk/events/endpoint_changed.h>
 #include <zmk/events/battery_state_changed.h>
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
@@ -131,6 +136,7 @@ enum per_key_effect {
     PER_KEY_EFFECT_COL_WAVE_FULL,
     PER_KEY_EFFECT_COL_WAVE_FULL_REV,
     PER_KEY_EFFECT_STARRY,
+    PER_KEY_EFFECT_RIPPLE,
     PER_KEY_EFFECT_NUMBER
 };
 
@@ -147,8 +153,9 @@ static inline bool flick_phase_on(int64_t t) {
 
 /* BLE status hues used by the per-key profile overlay. (The dedicated BT
  * LED's per-profile palette is a separate table, bt_hues[].) */
-#define BT_HUE_CONNECTED 120 /* green */
+#define BT_HUE_CONNECTED 180 /* cyan */
 #define BT_HUE_OPEN 240      /* blue */
+#define BT_HUE_AWAY 40       /* amber: paired, but the device is not connected */
 
 /* Idle timeout adjustment: 30s..120s in 15s steps (7 levels). */
 #define IDLE_TIMEOUT_MIN_MS 30000
@@ -200,18 +207,59 @@ static struct {
     bool bt_connected;
     int64_t bt_changed_at;    /* timestamp of last BT profile change */
     int64_t bat_requested_at; /* timestamp of last battery display request */
+    int64_t denied_at;        /* timestamp of last refused key press */
+    int64_t bt_on_wire_at;    /* timestamp of last BLE profile key press while on USB */
     int64_t usb_connected_at; /* timestamp of USB connection */
     int64_t adjust_at;        /* timestamp of last per-key adjustment */
-    uint8_t adjust_level;     /* normalized 0-100 for adjustment indicator */
+    uint16_t adjust_hue;      /* colour shown by the adjustment indicator */
     uint8_t active_layer;
 } indicator_cache;
 
 /* Per-key BLE-profile status overlay: shows the active profile's connection
  * state on its own top-row key (profile 0 -> leftmost key, 1 -> next, ...).
- * Blue flashing = open (never bonded, free to pair a new device); green
+ * Blue flashing = open (never bonded, free to pair a new device); cyan
  * 3 flashes = just connected. Live BLE state is queried at render time; the
- * only cached state is the end of the green "just connected" window. */
-static int64_t bt_overlay_green_until;
+ * only cached state is the end of the cyan "just connected" window. */
+static int64_t bt_overlay_connected_until;
+
+/* Setting feedback: while a setting is being changed, the letter keys that
+ * spell its name (e.g. H and U for hue) are solid white and the top row shows
+ * the result: the colour, a level bar, or the sub-effect's colours. */
+#define SETTING_FEEDBACK_MS 1500
+#define SETTING_LIMIT_BLINK_MS 150 /* off/on time of the blinks at a limit */
+#define SETTING_SWEEP_KEY_MS 50    /* wave preview: one more key lights every frame */
+#define SPEED_MAX 5
+#define SETTING_FEEDBACK_MIN_PCT 25 /* never dimmer than this, to stay readable */
+
+enum setting_row {
+    SETTING_ROW_HUE,
+    SETTING_ROW_SAT,
+    SETTING_ROW_BRT,
+    SETTING_ROW_SPD,
+    SETTING_ROW_SUB_EFFECT,
+};
+static int64_t setting_keys_at; /* 0 = never */
+static uint64_t setting_keys;   /* bit i = key i is a letter of its name */
+static int64_t setting_row_at;  /* 0 = never */
+static enum setting_row setting_row_kind;
+static bool setting_row_at_limit; /* the press could not change the value any further */
+
+/* Idle fade: fade out when going idle on battery, fade back in on wake. */
+#define WAKE_FADE_MS 300
+static int64_t idle_fade_start; /* 0 = no fade-out running */
+static int64_t wake_fade_start; /* 0 = no fade-in running */
+
+/* Full-board system animations that override everything else. */
+enum sys_anim {
+    SYS_ANIM_NONE,
+    SYS_ANIM_UNLOCK, /* green ring expanding from the board centre */
+    SYS_ANIM_LOCK,   /* red ring closing in on the centre, then dark */
+};
+#define UNLOCK_ANIM_MS 900
+#define LOCK_ANIM_MS 600
+static enum sys_anim sys_anim;
+static int64_t sys_anim_start;
+static bool led_map_locking; /* lock animation started: stay dark until power-off */
 
 /* --- HSB to RGB conversion --- */
 
@@ -371,7 +419,7 @@ static void per_key_effect_spectrum(void) {
 static void per_key_effect_swirl(void) {
     for (int i = 0; i < PER_KEY_COUNT; i++) {
         struct zmk_led_hsb hsb = lm_state.color;
-        hsb.h = (HUE_MAX / PER_KEY_COUNT * i + pk_animation_step) % HUE_MAX;
+        hsb.h = (HUE_MAX * i / PER_KEY_COUNT + pk_animation_step) % HUE_MAX;
         hsb.b = scale_brt(hsb.b, CONFIG_ZMK_LED_MAP_PER_KEY_BRT_MAX);
 
         uint8_t led_idx = per_key_map[i];
@@ -390,10 +438,11 @@ static inline uint8_t reactive_fade_ticks(void) {
     return ticks[lm_state.animation_speed - 1];
 }
 
-static void reactive_fade_render(uint16_t hue, int i) {
-    uint8_t fade_total = reactive_fade_ticks();
-    uint8_t brt = BRT_MAX * key_states[i].brightness / fade_total;
-
+/* Colour for reactive-style effects at `brt` percent of the effect's own
+ * envelope: computed at full HSB brightness, then scaled once by the combined
+ * envelope x user brightness x reactive cap, which keeps sub-levels at low
+ * brightness settings. brt must be 0-100. */
+static struct led_rgb reactive_rgb(uint16_t hue, uint8_t brt) {
     struct zmk_led_hsb hsb = {.h = hue, .s = lm_state.color.s, .b = BRT_MAX};
     struct led_rgb rgb = hsb_to_rgb(hsb);
     uint32_t scale = (uint32_t)brt * lm_state.color.b * CONFIG_ZMK_LED_MAP_REACTIVE_BRT_MAX;
@@ -401,9 +450,19 @@ static void reactive_fade_render(uint16_t hue, int i) {
     rgb.r = (uint8_t)((uint32_t)rgb.r * scale / divisor);
     rgb.g = (uint8_t)((uint32_t)rgb.g * scale / divisor);
     rgb.b = (uint8_t)((uint32_t)rgb.b * scale / divisor);
+    return rgb;
+}
+
+static void reactive_fade_render(uint16_t hue, int i) {
+    uint8_t fade_total = reactive_fade_ticks();
+    /* A speed change can leave a fade counter above the new fade length;
+     * clamp it so brightness never exceeds 100% (the RGB math would wrap). */
+    uint8_t level = MIN(key_states[i].brightness, fade_total);
+    uint8_t brt = BRT_MAX * level / fade_total;
+
     uint8_t led_idx = per_key_map[i];
     if (led_idx < TOTAL_LEDS) {
-        pixels[led_idx] = rgb;
+        pixels[led_idx] = reactive_rgb(hue, brt);
     }
 }
 
@@ -439,15 +498,26 @@ static void per_key_effect_reactive_fade_solid(void) {
 #define STARRY_FADE_OUT_TICKS 10 /* ~500ms linear fade out */
 
 static void per_key_effect_starry(void) {
-    /* Randomly trigger a key every 200-900ms with random color */
+    /* Light a random dark key with a random colour every 200-900 ms at the
+     * default speed (3); higher speeds light stars more often. */
     int64_t now = k_uptime_get();
     if (now >= starry_next_trigger) {
-        int idx = k_cycle_get_32() % PER_KEY_COUNT;
-        key_states[idx].hue = (uint16_t)(k_cycle_get_32() % HUE_MAX);
-        key_states[idx].fade_in_ticks = STARRY_FADE_IN_TICKS;
-        key_states[idx].hold_ticks = 20 + (k_cycle_get_32() % 41); /* 1-3s */
-        key_states[idx].brightness = STARRY_FADE_OUT_TICKS;        /* preload fade-out counter */
-        starry_next_trigger = now + 200 + (k_cycle_get_32() % 701);
+        /* Only start a star on a dark key so a lit one never restarts
+         * mid-twinkle; on a busy board give up after a few tries. */
+        for (int tries = 0; tries < 4; tries++) {
+            int idx = k_cycle_get_32() % PER_KEY_COUNT;
+            if (key_states[idx].fade_in_ticks || key_states[idx].hold_ticks ||
+                key_states[idx].brightness) {
+                continue;
+            }
+            key_states[idx].hue = (uint16_t)(k_cycle_get_32() % HUE_MAX);
+            key_states[idx].fade_in_ticks = STARRY_FADE_IN_TICKS;
+            key_states[idx].hold_ticks = 20 + (k_cycle_get_32() % 41); /* 1-3s */
+            key_states[idx].brightness = STARRY_FADE_OUT_TICKS; /* preload fade-out counter */
+            break;
+        }
+        starry_next_trigger =
+            now + (200 + (k_cycle_get_32() % 701)) * 3 / MAX(lm_state.animation_speed, 1);
     }
 
     /* Render and advance phases: fade in → hold → fade out (all linear) */
@@ -468,18 +538,99 @@ static void per_key_effect_starry(void) {
             continue;
         }
 
-        /* Compute HSB at full brightness, then scale RGB with combined
-         * brightness in one step to preserve sub-levels at low settings */
-        struct zmk_led_hsb hsb = {.h = key_states[i].hue, .s = lm_state.color.s, .b = BRT_MAX};
-        struct led_rgb rgb = hsb_to_rgb(hsb);
-        uint32_t scale = (uint32_t)brt * lm_state.color.b * CONFIG_ZMK_LED_MAP_REACTIVE_BRT_MAX;
-        uint32_t divisor = (uint32_t)BRT_MAX * 100 * 100;
-        rgb.r = (uint8_t)((uint32_t)rgb.r * scale / divisor);
-        rgb.g = (uint8_t)((uint32_t)rgb.g * scale / divisor);
-        rgb.b = (uint8_t)((uint32_t)rgb.b * scale / divisor);
         uint8_t led_idx = per_key_map[i];
         if (led_idx < TOTAL_LEDS) {
-            pixels[led_idx] = rgb;
+            pixels[led_idx] = reactive_rgb(key_states[i].hue, brt);
+        }
+    }
+}
+
+/* --- Ring geometry (ripple effect, lock/unlock animations) --- */
+
+/* Intensity 0..1 of a ring of radius r and half-width w at distance d. */
+static inline float ring_intensity(float d, float r, float w) {
+    float off = fabsf(d - r);
+    return off < w ? 1.0f - off / w : 0.0f;
+}
+
+static inline float key_distance(int key, int16_t x, int16_t y) {
+    float dx = (float)(per_key_x[key] - x);
+    float dy = (float)(per_key_y[key] - y);
+    return sqrtf(dx * dx + dy * dy);
+}
+
+/* Board centre and the distance from it to the farthest key centre, for
+ * the full-board rings. Computed once at init from the key geometry. */
+static int16_t board_cx, board_cy;
+static float board_radius;
+
+static void board_geometry_init(void) {
+    int16_t min_x = INT16_MAX, max_x = INT16_MIN, min_y = INT16_MAX, max_y = INT16_MIN;
+    for (int i = 0; i < PER_KEY_COUNT; i++) {
+        min_x = MIN(min_x, per_key_x[i]);
+        max_x = MAX(max_x, per_key_x[i]);
+        min_y = MIN(min_y, per_key_y[i]);
+        max_y = MAX(max_y, per_key_y[i]);
+    }
+    board_cx = (min_x + max_x) / 2;
+    board_cy = (min_y + max_y) / 2;
+    board_radius = 0;
+    for (int i = 0; i < PER_KEY_COUNT; i++) {
+        board_radius = MAX(board_radius, key_distance(i, board_cx, board_cy));
+    }
+}
+
+/* --- Ripple: each key press sends a ring outward across the board --- */
+
+#define RIPPLE_SLOTS 8       /* concurrent rings; a new press replaces the oldest */
+#define RIPPLE_WIDTH 120.0f  /* ring half-width, 1/100 key units */
+#define RIPPLE_MAX_R 1300.0f /* ring has faded out completely at this radius */
+
+static struct {
+    int64_t start; /* 0 = slot free */
+    int16_t x, y;
+    uint16_t hue;
+} ripples[RIPPLE_SLOTS];
+static uint8_t ripple_next;
+
+static void ripple_add(int key) {
+    ripples[ripple_next].start = k_uptime_get();
+    ripples[ripple_next].x = per_key_x[key];
+    ripples[ripple_next].y = per_key_y[key];
+    ripples[ripple_next].hue = (uint16_t)(k_cycle_get_32() % HUE_MAX);
+    ripple_next = (ripple_next + 1) % RIPPLE_SLOTS;
+}
+
+static void per_key_effect_ripple(void) {
+    int64_t now = k_uptime_get();
+    /* Ring speed in 1/100 key units per ms: 6 keys/s at speed 1 up to
+     * 18 keys/s at speed 5. */
+    float speed = (300.0f + 300.0f * lm_state.animation_speed) / 1000.0f;
+
+    for (int s = 0; s < RIPPLE_SLOTS; s++) {
+        if (ripples[s].start != 0 && (now - ripples[s].start) * speed >= RIPPLE_MAX_R) {
+            ripples[s].start = 0; /* faded out */
+        }
+    }
+
+    for (int i = 0; i < PER_KEY_COUNT; i++) {
+        float best = 0.0f;
+        uint16_t hue = 0;
+        for (int s = 0; s < RIPPLE_SLOTS; s++) {
+            if (ripples[s].start == 0) {
+                continue;
+            }
+            float r = (now - ripples[s].start) * speed;
+            float v = ring_intensity(key_distance(i, ripples[s].x, ripples[s].y), r, RIPPLE_WIDTH) *
+                      (1.0f - r / RIPPLE_MAX_R);
+            if (v > best) {
+                best = v;
+                hue = ripples[s].hue;
+            }
+        }
+        uint8_t led_idx = per_key_map[i];
+        if (best > 0.0f && led_idx < TOTAL_LEDS) {
+            pixels[led_idx] = reactive_rgb(hue, (uint8_t)(best * BRT_MAX));
         }
     }
 }
@@ -527,6 +678,20 @@ static void per_key_effect_col_wave(uint16_t hue_start, uint16_t hue_range, int 
 
     pk_animation_step += lm_state.animation_speed;
     pk_animation_step = pk_animation_step % HUE_MAX;
+}
+
+/* Effects that only light up in response to key presses. */
+static bool led_map_effect_event_driven(void) {
+    switch (lm_state.current_effect) {
+    case PER_KEY_EFFECT_REACTIVE_FADE_FULL:
+    case PER_KEY_EFFECT_REACTIVE_FADE_COOL:
+    case PER_KEY_EFFECT_REACTIVE_FADE_WARM:
+    case PER_KEY_EFFECT_REACTIVE_FADE_SOLID:
+    case PER_KEY_EFFECT_RIPPLE:
+        return true;
+    default:
+        return false;
+    }
 }
 
 static void render_per_key_leds(void) {
@@ -594,9 +759,335 @@ static void render_per_key_leds(void) {
     case PER_KEY_EFFECT_STARRY:
         per_key_effect_starry();
         break;
+    case PER_KEY_EFFECT_RIPPLE:
+        per_key_effect_ripple();
+        break;
     default:
         break;
     }
+}
+
+/* --- Layer colours (layer status LED) --- */
+
+static const struct led_rgb layer_colors[] = {
+    {.r = CONFIG_ZMK_LED_MAP_LAYER1_R,
+     .g = CONFIG_ZMK_LED_MAP_LAYER1_G,
+     .b = CONFIG_ZMK_LED_MAP_LAYER1_B},
+    {.r = CONFIG_ZMK_LED_MAP_LAYER2_R,
+     .g = CONFIG_ZMK_LED_MAP_LAYER2_G,
+     .b = CONFIG_ZMK_LED_MAP_LAYER2_B},
+    {.r = CONFIG_ZMK_LED_MAP_LAYER3_R,
+     .g = CONFIG_ZMK_LED_MAP_LAYER3_G,
+     .b = CONFIG_ZMK_LED_MAP_LAYER3_B},
+    {.r = CONFIG_ZMK_LED_MAP_LAYER4_R,
+     .g = CONFIG_ZMK_LED_MAP_LAYER4_G,
+     .b = CONFIG_ZMK_LED_MAP_LAYER4_B},
+    {.r = CONFIG_ZMK_LED_MAP_LAYER5_R,
+     .g = CONFIG_ZMK_LED_MAP_LAYER5_G,
+     .b = CONFIG_ZMK_LED_MAP_LAYER5_B},
+    {.r = CONFIG_ZMK_LED_MAP_LAYER6_R,
+     .g = CONFIG_ZMK_LED_MAP_LAYER6_G,
+     .b = CONFIG_ZMK_LED_MAP_LAYER6_B},
+    {.r = CONFIG_ZMK_LED_MAP_LAYER7_R,
+     .g = CONFIG_ZMK_LED_MAP_LAYER7_G,
+     .b = CONFIG_ZMK_LED_MAP_LAYER7_B},
+};
+
+/* --- Effect groups (effect cycling) --- */
+
+/* Main cycle (EFF/EFR): one entry per group, ascending effect values. */
+static const uint8_t effect_main_groups[] = {
+    PER_KEY_EFFECT_SOLID,
+    PER_KEY_EFFECT_BREATHE,
+    PER_KEY_EFFECT_SPECTRUM,
+    PER_KEY_EFFECT_SWIRL,
+    PER_KEY_EFFECT_REACTIVE_FADE_FULL,
+    PER_KEY_EFFECT_ROW_WAVE_COOL,
+    PER_KEY_EFFECT_COL_WAVE_COOL,
+    PER_KEY_EFFECT_STARRY,
+    PER_KEY_EFFECT_RIPPLE,
+};
+
+/* Sub-effect cycles (SUB_EFF/SUB_EFR). */
+static const uint8_t group_basic[] = {
+    PER_KEY_EFFECT_SOLID,
+    PER_KEY_EFFECT_BREATHE,
+    PER_KEY_EFFECT_SPECTRUM,
+    PER_KEY_EFFECT_SWIRL,
+};
+static const uint8_t group_fade[] = {
+    PER_KEY_EFFECT_REACTIVE_FADE_FULL,
+    PER_KEY_EFFECT_REACTIVE_FADE_COOL,
+    PER_KEY_EFFECT_REACTIVE_FADE_WARM,
+    PER_KEY_EFFECT_REACTIVE_FADE_SOLID,
+};
+static const uint8_t group_row_wave[] = {
+    PER_KEY_EFFECT_ROW_WAVE_COOL, PER_KEY_EFFECT_ROW_WAVE_COOL_REV,
+    PER_KEY_EFFECT_ROW_WAVE_WARM, PER_KEY_EFFECT_ROW_WAVE_WARM_REV,
+    PER_KEY_EFFECT_ROW_WAVE_FULL, PER_KEY_EFFECT_ROW_WAVE_FULL_REV,
+};
+static const uint8_t group_col_wave[] = {
+    PER_KEY_EFFECT_COL_WAVE_COOL, PER_KEY_EFFECT_COL_WAVE_COOL_REV,
+    PER_KEY_EFFECT_COL_WAVE_WARM, PER_KEY_EFFECT_COL_WAVE_WARM_REV,
+    PER_KEY_EFFECT_COL_WAVE_FULL, PER_KEY_EFFECT_COL_WAVE_FULL_REV,
+};
+static const struct {
+    const uint8_t *effects;
+    uint8_t len;
+} effect_sub_groups[] = {
+    {group_basic, ARRAY_SIZE(group_basic)},
+    {group_fade, ARRAY_SIZE(group_fade)},
+    {group_row_wave, ARRAY_SIZE(group_row_wave)},
+    {group_col_wave, ARRAY_SIZE(group_col_wave)},
+};
+
+static int effect_main_index(uint8_t effect) {
+    for (int i = ARRAY_SIZE(effect_main_groups) - 1; i >= 0; i--) {
+        if (effect >= effect_main_groups[i]) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+/* Sub-effect group containing `effect` (NULL if it has none) and its index. */
+static int effect_sub_group(uint8_t effect, const uint8_t **effects, int *idx) {
+    for (int g = 0; g < (int)ARRAY_SIZE(effect_sub_groups); g++) {
+        for (int i = 0; i < effect_sub_groups[g].len; i++) {
+            if (effect_sub_groups[g].effects[i] == effect) {
+                *effects = effect_sub_groups[g].effects;
+                *idx = i;
+                return effect_sub_groups[g].len;
+            }
+        }
+    }
+    *effects = NULL;
+    *idx = 0;
+    return 0;
+}
+
+/* --- System animations (lock / unlock) --- */
+
+static int sys_anim_duration(void) {
+    return sys_anim == SYS_ANIM_UNLOCK ? UNLOCK_ANIM_MS
+           : sys_anim == SYS_ANIM_LOCK ? LOCK_ANIM_MS
+                                       : 0;
+}
+
+static bool sys_anim_active(void) {
+    return sys_anim != SYS_ANIM_NONE && k_uptime_get() - sys_anim_start < sys_anim_duration();
+}
+
+static void sys_anim_begin(enum sys_anim anim) {
+    sys_anim = anim;
+    sys_anim_start = k_uptime_get();
+}
+
+/* Unlock: a green ring expands from the board centre past the edges.
+ * Lock: the whole board goes dark and a red ring closes in on the centre.
+ * Both fade as they go. Shown regardless of the per-key/indicator toggles. */
+static void render_sys_anim(void) {
+    if (!sys_anim_active()) {
+        return;
+    }
+    float t = (float)(k_uptime_get() - sys_anim_start) / sys_anim_duration();
+    const float width = 150.0f;
+    float span = board_radius + width;
+    float radius;
+    uint16_t hue;
+
+    if (sys_anim == SYS_ANIM_LOCK) {
+        memset(pixels, 0, sizeof(pixels)); /* indicators go dark too */
+        radius = (1.0f - t) * span;
+        hue = 0;
+    } else {
+        radius = t * span;
+        hue = 120;
+    }
+    float amp = 1.0f - t;
+
+    for (int i = 0; i < PER_KEY_COUNT; i++) {
+        uint8_t led_idx = per_key_map[i];
+        if (led_idx >= TOTAL_LEDS) {
+            continue;
+        }
+        float v = ring_intensity(key_distance(i, board_cx, board_cy), radius, width) * amp;
+        struct zmk_led_hsb hsb = {
+            .h = hue, .s = SAT_MAX, .b = (uint8_t)(v * CONFIG_ZMK_LED_MAP_PER_KEY_BRT_MAX)};
+        pixels[led_idx] = hsb_to_rgb(hsb);
+    }
+}
+
+/* --- Setting feedback --- */
+
+static bool setting_keys_active(void) {
+    return setting_keys_at > 0 && k_uptime_get() - setting_keys_at < SETTING_FEEDBACK_MS;
+}
+
+static bool setting_row_active(void) {
+    return setting_row_at > 0 && k_uptime_get() - setting_row_at < SETTING_FEEDBACK_MS;
+}
+
+static int color_brt_min(void) {
+    /* Keep a few steps of floor so the LEDs never dim to nothing, but never
+     * above the configured start brightness (BRD must not brighten). */
+    return MIN(CONFIG_ZMK_RGB_UNDERGLOW_BRT_STEP * 3, CONFIG_ZMK_LED_MAP_BRT_START);
+}
+
+/* Brightness the current effect would use for a fully lit key, in percent. */
+static uint8_t setting_feedback_pct(void) {
+    bool reactive_cap =
+        led_map_effect_event_driven() || lm_state.current_effect == PER_KEY_EFFECT_STARRY;
+    uint8_t cap =
+        reactive_cap ? CONFIG_ZMK_LED_MAP_REACTIVE_BRT_MAX : CONFIG_ZMK_LED_MAP_PER_KEY_BRT_MAX;
+    return MAX(scale_brt(lm_state.color.b, cap), SETTING_FEEDBACK_MIN_PCT);
+}
+
+static void set_key_color(int key, uint16_t hue, uint8_t sat, uint8_t pct) {
+    uint8_t led_idx = per_key_map[key];
+    if (led_idx < TOTAL_LEDS) {
+        pixels[led_idx] = hsb_to_rgb((struct zmk_led_hsb){.h = hue, .s = sat, .b = pct});
+    }
+}
+
+/* Number of half keys to light for `value` on a level bar over the top row:
+ * one key at the minimum, the whole row at the maximum, with a half-bright
+ * last key for the steps in between. */
+static int setting_bar_half_keys(int value, int min, int max) {
+    int span = 2 * per_key_row_sizes[0] - 2;
+    int range = max - min;
+    return 2 + (MAX(value - min, 0) * span + range / 2) / range;
+}
+
+/* Top row preview of the current sub-effect in its own colours: the cool, warm
+ * or full hue range spread over the row, or the chosen colour. Waves fill in
+ * from the side they travel from, which tells a wave and its reverse apart. */
+static void render_sub_effect_row(int64_t elapsed, uint8_t pct) {
+    int row_len = per_key_row_sizes[0];
+    int hue_start = 0;
+    int hue_range = HUE_MAX - HUE_MAX / row_len; /* full circle, no repeated red */
+    int wave_dir = 0;
+    int hue_shift = 0;
+
+    switch (lm_state.current_effect) {
+    case PER_KEY_EFFECT_BREATHE: {
+        /* One breath: full, dark, full */
+        int half = SETTING_FEEDBACK_MS / 2;
+        pct = pct * abs((int)elapsed - half) / half;
+    }
+        __fallthrough;
+    case PER_KEY_EFFECT_SOLID:
+    case PER_KEY_EFFECT_REACTIVE_FADE_SOLID:
+        hue_start = lm_state.color.h;
+        hue_range = 0;
+        break;
+    case PER_KEY_EFFECT_SPECTRUM:
+        /* The whole row runs through the colours together */
+        hue_range = 0;
+        hue_shift = (int)elapsed * HUE_MAX / SETTING_FEEDBACK_MS;
+        break;
+    case PER_KEY_EFFECT_REACTIVE_FADE_COOL:
+    case PER_KEY_EFFECT_ROW_WAVE_COOL:
+    case PER_KEY_EFFECT_ROW_WAVE_COOL_REV:
+    case PER_KEY_EFFECT_COL_WAVE_COOL:
+    case PER_KEY_EFFECT_COL_WAVE_COOL_REV:
+        hue_start = 120;
+        hue_range = 120;
+        break;
+    case PER_KEY_EFFECT_REACTIVE_FADE_WARM:
+    case PER_KEY_EFFECT_ROW_WAVE_WARM:
+    case PER_KEY_EFFECT_ROW_WAVE_WARM_REV:
+    case PER_KEY_EFFECT_COL_WAVE_WARM:
+    case PER_KEY_EFFECT_COL_WAVE_WARM_REV:
+        hue_range = 60;
+        break;
+    default:
+        break;
+    }
+
+    switch (lm_state.current_effect) {
+    case PER_KEY_EFFECT_ROW_WAVE_COOL:
+    case PER_KEY_EFFECT_ROW_WAVE_WARM:
+    case PER_KEY_EFFECT_ROW_WAVE_FULL:
+    case PER_KEY_EFFECT_COL_WAVE_COOL:
+    case PER_KEY_EFFECT_COL_WAVE_WARM:
+    case PER_KEY_EFFECT_COL_WAVE_FULL:
+        wave_dir = -1; /* hues rise with time, so the pattern moves left */
+        break;
+    case PER_KEY_EFFECT_ROW_WAVE_COOL_REV:
+    case PER_KEY_EFFECT_ROW_WAVE_WARM_REV:
+    case PER_KEY_EFFECT_ROW_WAVE_FULL_REV:
+    case PER_KEY_EFFECT_COL_WAVE_COOL_REV:
+    case PER_KEY_EFFECT_COL_WAVE_WARM_REV:
+    case PER_KEY_EFFECT_COL_WAVE_FULL_REV:
+        wave_dir = 1;
+        break;
+    default:
+        break;
+    }
+
+    int filled = wave_dir == 0 ? row_len : (int)(elapsed / SETTING_SWEEP_KEY_MS) + 1;
+    for (int k = 0; k < row_len; k++) {
+        int order = wave_dir < 0 ? row_len - 1 - k : k;
+        int hue = (hue_start + k * hue_range / (row_len - 1) + hue_shift) % HUE_MAX;
+        set_key_color(k, hue, lm_state.color.s, order < filled ? pct : 0);
+    }
+}
+
+/* Top row: hue and saturation fill it with the chosen colour, brightness is a
+ * bar in that colour, speed a white bar, and a sub-effect shows its colours.
+ * Blinks twice when the setting can't go any further. */
+static void render_setting_row(void) {
+    if (!setting_row_active()) {
+        return;
+    }
+    int64_t elapsed = k_uptime_get() - setting_row_at;
+    int64_t phase = elapsed / SETTING_LIMIT_BLINK_MS;
+    int row_len = per_key_row_sizes[0];
+    uint8_t pct = setting_feedback_pct();
+    if (setting_row_at_limit && (phase == 0 || phase == 2)) {
+        pct = 0;
+    }
+
+    int half_keys = 2 * row_len;
+    uint8_t sat = lm_state.color.s;
+    switch (setting_row_kind) {
+    case SETTING_ROW_SUB_EFFECT:
+        render_sub_effect_row(elapsed, pct);
+        return;
+    case SETTING_ROW_BRT:
+        half_keys = setting_bar_half_keys(lm_state.color.b, color_brt_min(), BRT_MAX);
+        break;
+    case SETTING_ROW_SPD:
+        half_keys = setting_bar_half_keys(lm_state.animation_speed, 1, SPEED_MAX);
+        sat = 0;
+        break;
+    default:
+        break;
+    }
+
+    for (int k = 0; k < row_len; k++) {
+        int fill = CLAMP(half_keys - 2 * k, 0, 2);
+        set_key_color(k, lm_state.color.h, sat, pct * fill / 2);
+    }
+}
+
+static void render_setting_keys(void) {
+    if (!setting_keys_active()) {
+        return;
+    }
+    uint8_t pct = setting_feedback_pct();
+    for (int i = 0; i < PER_KEY_COUNT; i++) {
+        if (setting_keys & BIT64(i)) {
+            set_key_color(i, 0, 0, pct);
+        }
+    }
+}
+
+static void setting_row_show(enum setting_row setting, bool at_limit) {
+    setting_row_kind = setting;
+    setting_row_at_limit = at_limit;
+    setting_row_at = k_uptime_get();
 }
 
 /* --- Per-key BLE profile status overlay --- */
@@ -607,12 +1098,12 @@ static void render_per_key_leds(void) {
 #define BT_STATUS_ROW_KEYS (per_key_row_sizes[0])
 
 /* How long BT status feedback runs after a profile change: 3 blink periods.
- * Shared by the overlay's green window and the dedicated BT LED's solid
+ * Shared by the overlay's cyan window and the dedicated BT LED's solid
  * window so the two indicators start and stop together. */
 #define BT_STATUS_FEEDBACK_MS (3 * CONFIG_ZMK_LED_MAP_BAT_FLICK_PERIOD)
 
 /* True while the per-key BLE profile status is being shown (blue "ready to
- * connect", or the green just-connected 3-flash). Used to blank the top row,
+ * connect", or the cyan just-connected 3-flash). Used to blank the top row,
  * to suppress the dedicated BT status LED (redundant), and to keep the render
  * timer alive via led_map_check_timer(). Gated like the dedicated BT LED
  * (only after a profile change, not on USB) but deliberately NOT on the
@@ -623,8 +1114,8 @@ static bool bt_profile_overlay_active(void) {
         zmk_endpoint_get_selected().transport == ZMK_TRANSPORT_USB) {
         return false;
     }
-    if (bt_overlay_green_until > k_uptime_get()) {
-        return true; /* green just-connected window */
+    if (bt_overlay_connected_until > k_uptime_get()) {
+        return true; /* cyan just-connected window */
     }
     /* Blue: the active profile is open (never bonded) and waiting for a new
      * device. Queried live so state restored by settings load after init, or
@@ -635,14 +1126,27 @@ static bool bt_profile_overlay_active(void) {
 #endif
 }
 
+/* True while showing a BLE profile change made with a key press during USB
+ * output: the output stays on USB (indicator LEDs hold the USB green) and only
+ * the profile behind it changed (its key flashes 3 times). Ends early if the
+ * output leaves USB, where the regular BLE status takes over. */
+static bool bt_on_wire_active(void) {
+    return indicator_cache.bt_on_wire_at > 0 &&
+           k_uptime_get() - indicator_cache.bt_on_wire_at < BT_STATUS_FEEDBACK_MS &&
+           zmk_endpoint_get_selected().transport == ZMK_TRANSPORT_USB;
+}
+
 /* Overlay the active BLE profile's status onto its top-row key:
- *   - green, 3 flashes : the profile just connected (after switching to it)
+ *   - cyan, 3 flashes  : the profile just connected (after switching to it)
  *   - blue, flashing   : the profile is open / ready to pair a new device
+ *   - amber            : paired but not connected (only shown while on USB;
+ *                        on BLE the dedicated BT LED flicks for this)
  * Only the active profile's key is shown. Profile index maps directly to key
  * position (0 = leftmost top-row key). */
 static void render_bt_profile_overlay(void) {
 #if IS_ENABLED(CONFIG_ZMK_BLE)
-    if (!bt_profile_overlay_active()) {
+    bool on_wire = bt_on_wire_active();
+    if (!on_wire && !bt_profile_overlay_active()) {
         return; /* no status to show; per-key effect runs normally */
     }
 
@@ -665,11 +1169,19 @@ static void render_bt_profile_overlay(void) {
     }
 
     /* Blink phase is anchored to the profile-change timestamp (like the
-     * battery display) so the green window renders exactly 3 clean flashes
+     * battery display) so the cyan window renders exactly 3 clean flashes
      * no matter when the connect lands. */
     int64_t now = k_uptime_get();
-    if (flick_phase_on(now - indicator_cache.bt_changed_at)) {
-        uint16_t hue = (bt_overlay_green_until > now) ? BT_HUE_CONNECTED : BT_HUE_OPEN;
+    int64_t start = on_wire ? indicator_cache.bt_on_wire_at : indicator_cache.bt_changed_at;
+    if (flick_phase_on(now - start)) {
+        uint16_t hue;
+        if (on_wire) {
+            hue = zmk_ble_active_profile_is_connected() ? BT_HUE_CONNECTED
+                  : zmk_ble_active_profile_is_open()    ? BT_HUE_OPEN
+                                                        : BT_HUE_AWAY;
+        } else {
+            hue = (bt_overlay_connected_until > now) ? BT_HUE_CONNECTED : BT_HUE_OPEN;
+        }
         struct zmk_led_hsb hsb = {.h = hue, .s = SAT_MAX, .b = CONFIG_ZMK_LED_MAP_PER_KEY_BRT_MAX};
         pixels[led_idx] = hsb_to_rgb(hsb);
     }
@@ -677,6 +1189,17 @@ static void render_bt_profile_overlay(void) {
 }
 
 /* --- Indicator rendering --- */
+
+/* "Can't do that" feedback for a key press that was refused: switching to USB
+ * with no USB host connected, or lock mode while USB powered. All three indicator LEDs blink red 3
+ * times. The period is a multiple of twice the 50 ms frame time so every blink has the same length.
+ */
+#define DENIED_PERIOD_MS 400
+#define DENIED_MS (3 * DENIED_PERIOD_MS)
+
+static bool denied_active(void) {
+    return indicator_cache.denied_at > 0 && k_uptime_get() - indicator_cache.denied_at < DENIED_MS;
+}
 
 /* True when a host lock indicator (HID_INDICATOR_* mask) is on for the
  * current endpoint. Lock states only mean something while that host is
@@ -698,6 +1221,26 @@ static void render_indicator_leds(void) {
         .g = (uint8_t)((uint16_t)(rgb_val).g * CONFIG_ZMK_LED_MAP_INDICATOR_BRT_MAX / 100),        \
         .b = (uint8_t)((uint16_t)(rgb_val).b * CONFIG_ZMK_LED_MAP_INDICATOR_BRT_MAX / 100),        \
     })
+
+    /* Refused key press: exclusive control of the indicator LEDs, and shown
+     * regardless of the indicators toggle since a key press asked for it. */
+    if (denied_active()) {
+        struct led_rgb red = {0};
+        if ((k_uptime_get() - indicator_cache.denied_at) % DENIED_PERIOD_MS <
+            DENIED_PERIOD_MS / 2) {
+            red.r = 255;
+        }
+#if CAPS_LED_INDEX >= 0
+        pixels[CAPS_LED_INDEX] = INDICATOR_SCALE_RGB(red);
+#endif
+#if BT_LED_INDEX >= 0
+        pixels[BT_LED_INDEX] = INDICATOR_SCALE_RGB(red);
+#endif
+#if LAYER_LED_INDEX >= 0
+        pixels[LAYER_LED_INDEX] = INDICATOR_SCALE_RGB(red);
+#endif
+        return;
+    }
 
     /* Battery display takes exclusive control of indicator LEDs.
      * Flick 3 times then off. During off phase, indicator LEDs are black. */
@@ -744,6 +1287,22 @@ static void render_indicator_leds(void) {
         }
     }
 
+    /* BLE profile switched while on USB: steady USB green says the output is
+     * still wired while the profile's own key flashes its status. */
+    if (bt_on_wire_active()) {
+        struct led_rgb green = {.r = 0, .g = 255, .b = 0};
+#if CAPS_LED_INDEX >= 0
+        pixels[CAPS_LED_INDEX] = INDICATOR_SCALE_RGB(green);
+#endif
+#if BT_LED_INDEX >= 0
+        pixels[BT_LED_INDEX] = INDICATOR_SCALE_RGB(green);
+#endif
+#if LAYER_LED_INDEX >= 0
+        pixels[LAYER_LED_INDEX] = INDICATOR_SCALE_RGB(green);
+#endif
+        return;
+    }
+
     /* Everything below is ambient indicator state governed by the
      * indicators toggle. The battery display above is an explicit request
      * (key press or low-battery warning) and shows regardless. */
@@ -751,17 +1310,17 @@ static void render_indicator_leds(void) {
         return;
     }
 
-    /* USB connection animation: sweep in then out, 2 cycles
+    /* USB connection animation: one green sweep in then out across the
+     * indicator LEDs (5 steps x 125 ms = 625 ms)
      * Step 0: LED 0
      * Step 1: LED 0,1
      * Step 2: LED 0,1,2
      * Step 3: LED 1,2
      * Step 4: LED 2
-     * (5 steps per cycle)
      */
     {
         int64_t usb_elapsed = k_uptime_get() - indicator_cache.usb_connected_at;
-        int period = 500;
+        int period = 125;
         int steps_per_cycle = 5;
         int total_duration = steps_per_cycle * period;
 
@@ -795,9 +1354,8 @@ static void render_indicator_leds(void) {
     {
         int64_t adj_elapsed = k_uptime_get() - indicator_cache.adjust_at;
         if (indicator_cache.adjust_at > 0 && adj_elapsed < 1000) {
-            /* Adjustment indicator: red (0) at min → purple (280) at max */
-            uint16_t hue = (uint16_t)((uint32_t)indicator_cache.adjust_level * 280 / 100);
-            struct zmk_led_hsb hsb = {.h = hue, .s = SAT_MAX, .b = BRT_MAX};
+            /* Adjustment indicator: a red (min) to purple (max) level gauge */
+            struct zmk_led_hsb hsb = {.h = indicator_cache.adjust_hue, .s = SAT_MAX, .b = BRT_MAX};
             pixels[CAPS_LED_INDEX] = INDICATOR_SCALE_RGB(hsb_to_rgb(hsb));
         } else if (lock_indicator_on(HID_INDICATOR_CAPS_LOCK)) {
             struct led_rgb color = {
@@ -838,7 +1396,7 @@ static void render_indicator_leds(void) {
          * Connected: solid for the shared feedback window, then off.
          * Not connected: flick until idle timeout.
          * Suppressed while the per-key profile overlay is showing (redundant).
-         * The solid window matches the overlay's green window so the LED does
+         * The solid window matches the overlay's cyan window so the LED does
          * not pop back on after the overlay's flashes end. */
         if (indicator_cache.bt_changed_at > 0 &&
             zmk_endpoint_get_selected().transport != ZMK_TRANSPORT_USB &&
@@ -865,30 +1423,7 @@ static void render_indicator_leds(void) {
 #if LAYER_LED_INDEX >= 0
     {
         uint8_t layer = indicator_cache.active_layer;
-        if (layer > 0 && layer <= 7) {
-            static const struct led_rgb layer_colors[] = {
-                {.r = CONFIG_ZMK_LED_MAP_LAYER1_R,
-                 .g = CONFIG_ZMK_LED_MAP_LAYER1_G,
-                 .b = CONFIG_ZMK_LED_MAP_LAYER1_B},
-                {.r = CONFIG_ZMK_LED_MAP_LAYER2_R,
-                 .g = CONFIG_ZMK_LED_MAP_LAYER2_G,
-                 .b = CONFIG_ZMK_LED_MAP_LAYER2_B},
-                {.r = CONFIG_ZMK_LED_MAP_LAYER3_R,
-                 .g = CONFIG_ZMK_LED_MAP_LAYER3_G,
-                 .b = CONFIG_ZMK_LED_MAP_LAYER3_B},
-                {.r = CONFIG_ZMK_LED_MAP_LAYER4_R,
-                 .g = CONFIG_ZMK_LED_MAP_LAYER4_G,
-                 .b = CONFIG_ZMK_LED_MAP_LAYER4_B},
-                {.r = CONFIG_ZMK_LED_MAP_LAYER5_R,
-                 .g = CONFIG_ZMK_LED_MAP_LAYER5_G,
-                 .b = CONFIG_ZMK_LED_MAP_LAYER5_B},
-                {.r = CONFIG_ZMK_LED_MAP_LAYER6_R,
-                 .g = CONFIG_ZMK_LED_MAP_LAYER6_G,
-                 .b = CONFIG_ZMK_LED_MAP_LAYER6_B},
-                {.r = CONFIG_ZMK_LED_MAP_LAYER7_R,
-                 .g = CONFIG_ZMK_LED_MAP_LAYER7_G,
-                 .b = CONFIG_ZMK_LED_MAP_LAYER7_B},
-            };
+        if (layer > 0 && layer <= ARRAY_SIZE(layer_colors)) {
             pixels[LAYER_LED_INDEX] = INDICATOR_SCALE_RGB(layer_colors[layer - 1]);
         }
     }
@@ -953,6 +1488,19 @@ static void led_map_update_strip(void) {
     }
 }
 
+/* True when the frame only changes in response to events: no time-driven
+ * per-key or underglow animation is running. Time-driven effects (breathe,
+ * spectrum, swirl, waves, starry) must keep ticking, so they never pause. */
+static bool led_map_frame_event_driven(void) {
+#if UNDERGLOW_COUNT > 0
+    struct zmk_rgb_underglow_render_state ug;
+    if (zmk_rgb_underglow_get_render_state(&ug) == 0 && ug.on) {
+        return false;
+    }
+#endif
+    return !lm_state.per_key_on || led_map_effect_event_driven();
+}
+
 #if IS_ENABLED(CONFIG_ZMK_LED_MAP_DARK_PAUSE)
 /* A dark frame must outlast one full blink period before pausing, so blink
  * off-phases (battery flicks, BT status) never cut the rail mid-animation. */
@@ -965,30 +1513,6 @@ static bool led_map_frame_is_dark(void) {
         }
     }
     return true;
-}
-
-/* True when the frame only changes in response to events: no time-driven
- * per-key or underglow animation is running. Time-driven effects (breathe,
- * spectrum, swirl, waves, starry) must keep ticking, so they never pause. */
-static bool led_map_frame_event_driven(void) {
-#if UNDERGLOW_COUNT > 0
-    struct zmk_rgb_underglow_render_state ug;
-    if (zmk_rgb_underglow_get_render_state(&ug) == 0 && ug.on) {
-        return false;
-    }
-#endif
-    if (!lm_state.per_key_on) {
-        return true;
-    }
-    switch (lm_state.current_effect) {
-    case PER_KEY_EFFECT_REACTIVE_FADE_FULL:
-    case PER_KEY_EFFECT_REACTIVE_FADE_COOL:
-    case PER_KEY_EFFECT_REACTIVE_FADE_WARM:
-    case PER_KEY_EFFECT_REACTIVE_FADE_SOLID:
-        return true;
-    default:
-        return false;
-    }
 }
 
 /* Dark pause: WS2812s draw quiescent current even when showing black, so
@@ -1009,18 +1533,65 @@ static void led_map_update_dark_pause(void) {
 }
 #endif /* IS_ENABLED(CONFIG_ZMK_LED_MAP_DARK_PAUSE) */
 
+/* True while the fade-out after going idle is still running. */
+static bool idle_fade_active(void) {
+    return CONFIG_ZMK_LED_MAP_IDLE_FADE_MS > 0 && led_map_idle && idle_fade_start > 0 &&
+           k_uptime_get() - idle_fade_start < CONFIG_ZMK_LED_MAP_IDLE_FADE_MS;
+}
+
+/* Whole-frame brightness 0-255 for the idle fade-out and the wake fade-in.
+ * Applied to the linear frame, so with gamma correction the fade is
+ * perceptually even. Never dims while USB powered (LEDs stay on then). */
+static uint8_t frame_dim_level(void) {
+    if (zmk_usb_is_powered()) {
+        return 255;
+    }
+    int64_t now = k_uptime_get();
+    if (led_map_idle) {
+        if (!idle_fade_active()) {
+            return 0;
+        }
+        return (uint8_t)(255 - 255 * (now - idle_fade_start) / CONFIG_ZMK_LED_MAP_IDLE_FADE_MS);
+    }
+    if (wake_fade_start > 0) {
+        int64_t el = now - wake_fade_start;
+        if (el < WAKE_FADE_MS) {
+            return (uint8_t)(255 * el / WAKE_FADE_MS);
+        }
+        wake_fade_start = 0;
+    }
+    return 255;
+}
+
 static void led_map_tick(struct k_work *work) {
     memset(pixels, 0, sizeof(pixels));
 
     render_underglow_leds();
     render_per_key_leds();
+    render_setting_row();
+    render_setting_keys();
     render_bt_profile_overlay();
     render_indicator_leds();
+    render_sys_anim();
+
+    if (led_map_locking && !sys_anim_active()) {
+        /* Lock animation finished: stay dark until the power-off. */
+        memset(pixels, 0, sizeof(pixels));
+    }
+
+    uint8_t dim = frame_dim_level();
+    if (dim < 255) {
+        for (int i = 0; i < TOTAL_LEDS; i++) {
+            pixels[i].r = (uint8_t)((uint16_t)pixels[i].r * dim / 255);
+            pixels[i].g = (uint8_t)((uint16_t)pixels[i].g * dim / 255);
+            pixels[i].b = (uint8_t)((uint16_t)pixels[i].b * dim / 255);
+        }
+    }
 
     led_map_update_strip();
 
     /* Re-evaluate after rendering so the timer self-stops once a time-bounded
-     * status (e.g. the BT green flash) ends and nothing else needs LEDs.
+     * status (e.g. the BT cyan flash) ends and nothing else needs LEDs.
      * Already on the low-priority queue, so call directly. */
 #if IS_ENABLED(CONFIG_ZMK_LED_MAP_DARK_PAUSE)
     led_map_update_dark_pause();
@@ -1077,7 +1648,11 @@ static void led_map_check_timer(void) {
     /* Never stop the timer when USB powered */
     if (zmk_usb_is_powered()) {
         need_leds = true;
-    } else if (led_map_idle || led_map_dark_paused) {
+    } else if (sys_anim_active() || led_map_locking) {
+        need_leds = true; /* lock/unlock animation, or dark until power-off */
+    } else if (led_map_idle) {
+        need_leds = idle_fade_active(); /* keep rendering while fading out */
+    } else if (led_map_dark_paused) {
         need_leds = false;
     } else {
         struct zmk_rgb_underglow_render_state ug;
@@ -1085,7 +1660,8 @@ static void led_map_check_timer(void) {
          * otherwise it would keep the rail powered with nothing to show. */
         bool ug_on = UNDERGLOW_COUNT > 0 && zmk_rgb_underglow_get_render_state(&ug) == 0 && ug.on;
         need_leds = lm_state.per_key_on || lm_state.indicators_on || ug_on ||
-                    bt_profile_overlay_active() || bat_display_active();
+                    bt_profile_overlay_active() || bat_display_active() || denied_active() ||
+                    setting_row_active() || setting_keys_active();
     }
 
     if (need_leds) {
@@ -1161,6 +1737,29 @@ static void led_map_handle_battery_level(uint8_t soc) {
 }
 #endif
 
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+/* Show the BLE status feedback for `index`: the dedicated BT LED in the
+ * profile's colour plus the top-row profile overlay. Used on a profile event
+ * and when the output switches from USB to BLE. */
+static void bt_status_feedback_start(uint8_t index) {
+    indicator_cache.bt_profile_index = index;
+    indicator_cache.bt_connected = zmk_ble_active_profile_is_connected();
+    indicator_cache.bt_changed_at = k_uptime_get();
+
+    /* Per-key profile overlay: (re)start the cyan "connected" window on
+     * any profile event while connected — a switch, a fresh connect, or a
+     * same-profile re-select (feedback replay). The blue "open" state
+     * needs no bookkeeping here (queried live at render time). Anchored
+     * to bt_changed_at, which also anchors the blink phase. */
+    if (indicator_cache.bt_connected) {
+        bt_overlay_connected_until = indicator_cache.bt_changed_at + BT_STATUS_FEEDBACK_MS;
+    }
+    /* The status may need to display while all other LED sources are off:
+     * start the render timer if the overlay is now active. */
+    led_map_request_timer_check();
+}
+#endif
+
 static int led_map_event_listener(const zmk_event_t *eh) {
     const struct zmk_position_state_changed *pos_ev = as_zmk_position_state_changed(eh);
     if (pos_ev != NULL) {
@@ -1180,6 +1779,9 @@ static int led_map_event_listener(const zmk_event_t *eh) {
                 case PER_KEY_EFFECT_REACTIVE_FADE_SOLID:
                     key_states[pos_ev->position].hue = (uint16_t)(k_cycle_get_32() % HUE_MAX);
                     key_states[pos_ev->position].brightness = reactive_fade_ticks();
+                    break;
+                case PER_KEY_EFFECT_RIPPLE:
+                    ripple_add(pos_ev->position);
                     break;
                 default:
                     break;
@@ -1202,21 +1804,7 @@ static int led_map_event_listener(const zmk_event_t *eh) {
 #if IS_ENABLED(CONFIG_ZMK_BLE)
     const struct zmk_ble_active_profile_changed *bt_ev = as_zmk_ble_active_profile_changed(eh);
     if (bt_ev != NULL) {
-        indicator_cache.bt_profile_index = bt_ev->index;
-        indicator_cache.bt_connected = zmk_ble_active_profile_is_connected();
-        indicator_cache.bt_changed_at = k_uptime_get();
-
-        /* Per-key profile overlay: (re)start the green "connected" window on
-         * any profile event while connected — a switch, a fresh connect, or a
-         * same-profile re-select (feedback replay). The blue "open" state
-         * needs no bookkeeping here (queried live at render time). Anchored
-         * to bt_changed_at, which also anchors the blink phase. */
-        if (indicator_cache.bt_connected) {
-            bt_overlay_green_until = indicator_cache.bt_changed_at + BT_STATUS_FEEDBACK_MS;
-        }
-        /* The status may need to display while all other LED sources are off:
-         * start the render timer if the overlay is now active. */
-        led_map_request_timer_check();
+        bt_status_feedback_start(bt_ev->index);
         return ZMK_EV_EVENT_BUBBLE;
     }
 #endif
@@ -1236,24 +1824,59 @@ static int led_map_event_listener(const zmk_event_t *eh) {
     }
 #endif
 
+    /* Output switched between USB and BLE (&out toggle, USB priority on
+     * plug-in, or fallback to BLE on unplug): replay that transport's
+     * connection feedback. Only transport changes count; a BLE profile switch
+     * also changes the endpoint but has its own handler above. */
+    const struct zmk_endpoint_changed *ep_ev = as_zmk_endpoint_changed(eh);
+    if (ep_ev != NULL) {
+        static enum zmk_transport last_transport = ZMK_TRANSPORT_NONE;
+        enum zmk_transport transport = ep_ev->endpoint.transport;
+
+        if (transport != last_transport) {
+            if (transport == ZMK_TRANSPORT_USB) {
+                indicator_cache.usb_connected_at = k_uptime_get(); /* USB sweep */
+                indicator_cache.denied_at = 0; /* plugged in: no longer refused */
+                indicator_cache.bt_changed_at = 0;
+                led_map_request_timer_check();
+            }
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+            else if (transport == ZMK_TRANSPORT_BLE) {
+                indicator_cache.usb_connected_at = 0; /* cut a running USB sweep */
+                bt_status_feedback_start(ep_ev->endpoint.ble.profile_index);
+            }
+#endif
+            last_transport = transport;
+        }
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    /* Raw USB state: the connect sweep is driven by the output switching to
+     * USB (above), not by these events, which also fire on every host
+     * suspend/resume. Unplugging still shows the BT status (not-connected
+     * flicks if no BLE host takes over). */
     const struct zmk_usb_conn_state_changed *usb_ev = as_zmk_usb_conn_state_changed(eh);
     if (usb_ev != NULL) {
         if (usb_ev->conn_state == ZMK_USB_CONN_NONE) {
             indicator_cache.usb_connected_at = 0;
             indicator_cache.bt_changed_at = k_uptime_get();
-        } else {
-            /* CONN_POWERED or CONN_HID — suppress BT LED */
-            indicator_cache.bt_changed_at = 0;
-            if (usb_ev->conn_state == ZMK_USB_CONN_HID) {
-                indicator_cache.usb_connected_at = k_uptime_get();
-            }
         }
         led_map_request_timer_check();
         return ZMK_EV_EVENT_BUBBLE;
     }
 
     if (as_zmk_activity_state_changed(eh)) {
+        bool was_idle = led_map_idle;
         led_map_idle = (zmk_activity_get_state() != ZMK_ACTIVITY_ACTIVE);
+        if (led_map_idle && !was_idle) {
+            /* Fade out only if something is actually lit right now. */
+            idle_fade_start = (led_map_timer_running && !led_map_dark_paused) ? k_uptime_get() : 0;
+        } else if (!led_map_idle && was_idle) {
+            idle_fade_start = 0;
+            /* Reactive effects start from dark anyway, and fading in would
+             * swallow the flash of the key press that woke the keyboard. */
+            wake_fade_start = led_map_frame_event_driven() ? 0 : k_uptime_get();
+        }
 #if CONFIG_ZMK_LED_MAP_LOW_BAT_WARN_LEVEL > 0
         if (!led_map_idle && bat_warn_deferred) {
             bat_warn_deferred = false;
@@ -1277,6 +1900,7 @@ ZMK_SUBSCRIPTION(led_map, zmk_hid_indicators_changed);
 #endif
 
 ZMK_SUBSCRIPTION(led_map, zmk_usb_conn_state_changed);
+ZMK_SUBSCRIPTION(led_map, zmk_endpoint_changed);
 #if CONFIG_ZMK_LED_MAP_LOW_BAT_WARN_LEVEL > 0
 ZMK_SUBSCRIPTION(led_map, zmk_battery_state_changed);
 #endif
@@ -1383,156 +2007,71 @@ int zmk_led_map_select_effect(int effect) {
     lm_state.current_effect = effect;
     pk_animation_step = 0;
     memset(key_states, 0, sizeof(key_states));
+    memset(ripples, 0, sizeof(ripples));
     return led_map_save_state();
 }
 
 int zmk_led_map_cycle_effect(int direction) {
-    /* Group representatives: first effect of each group */
-    static const uint8_t groups[] = {
-        PER_KEY_EFFECT_SOLID,
-        PER_KEY_EFFECT_BREATHE,
-        PER_KEY_EFFECT_SPECTRUM,
-        PER_KEY_EFFECT_SWIRL,
-        PER_KEY_EFFECT_REACTIVE_FADE_FULL,
-        PER_KEY_EFFECT_ROW_WAVE_COOL,
-        PER_KEY_EFFECT_COL_WAVE_COOL,
-        PER_KEY_EFFECT_STARRY,
-    };
-    int num_groups = ARRAY_SIZE(groups);
-
-    /* Find which group current effect belongs to */
-    int cur_group = 0;
-    for (int i = num_groups - 1; i >= 0; i--) {
-        if (lm_state.current_effect >= groups[i]) {
-            cur_group = i;
-            break;
-        }
-    }
-
+    int num_groups = ARRAY_SIZE(effect_main_groups);
+    int cur_group = effect_main_index(lm_state.current_effect);
     int next_group = (cur_group + num_groups + direction) % num_groups;
-    return zmk_led_map_select_effect(groups[next_group]);
+
+    return zmk_led_map_select_effect(effect_main_groups[next_group]);
 }
 
 int zmk_led_map_cycle_sub_effect(int direction) {
-    /* Effect groups for sub-effect cycling */
-    static const uint8_t group_basic[] = {
-        PER_KEY_EFFECT_SOLID,
-        PER_KEY_EFFECT_BREATHE,
-        PER_KEY_EFFECT_SPECTRUM,
-        PER_KEY_EFFECT_SWIRL,
-    };
-    static const uint8_t group_fade[] = {
-        PER_KEY_EFFECT_REACTIVE_FADE_FULL,
-        PER_KEY_EFFECT_REACTIVE_FADE_COOL,
-        PER_KEY_EFFECT_REACTIVE_FADE_WARM,
-        PER_KEY_EFFECT_REACTIVE_FADE_SOLID,
-    };
-    static const uint8_t group_row_wave[] = {
-        PER_KEY_EFFECT_ROW_WAVE_COOL, PER_KEY_EFFECT_ROW_WAVE_COOL_REV,
-        PER_KEY_EFFECT_ROW_WAVE_WARM, PER_KEY_EFFECT_ROW_WAVE_WARM_REV,
-        PER_KEY_EFFECT_ROW_WAVE_FULL, PER_KEY_EFFECT_ROW_WAVE_FULL_REV,
-    };
+    const uint8_t *group;
+    int idx;
+    int group_len = effect_sub_group(lm_state.current_effect, &group, &idx);
 
-    const uint8_t *group = NULL;
-    int group_len = 0;
-
-    uint8_t cur = lm_state.current_effect;
-
-    for (int i = 0; i < (int)ARRAY_SIZE(group_basic); i++) {
-        if (group_basic[i] == cur) {
-            group = group_basic;
-            group_len = ARRAY_SIZE(group_basic);
-            break;
-        }
+    if (group_len == 0) {
+        /* starry, ripple: no sub-effects, so just blink their colours */
+        setting_row_show(SETTING_ROW_SUB_EFFECT, true);
+        led_map_request_timer_check();
+        return 0;
     }
-    if (!group) {
-        for (int i = 0; i < (int)ARRAY_SIZE(group_fade); i++) {
-            if (group_fade[i] == cur) {
-                group = group_fade;
-                group_len = ARRAY_SIZE(group_fade);
-                break;
-            }
-        }
-    }
-    if (!group) {
-        for (int i = 0; i < (int)ARRAY_SIZE(group_row_wave); i++) {
-            if (group_row_wave[i] == cur) {
-                group = group_row_wave;
-                group_len = ARRAY_SIZE(group_row_wave);
-                break;
-            }
-        }
-    }
-    static const uint8_t group_col_wave[] = {
-        PER_KEY_EFFECT_COL_WAVE_COOL, PER_KEY_EFFECT_COL_WAVE_COOL_REV,
-        PER_KEY_EFFECT_COL_WAVE_WARM, PER_KEY_EFFECT_COL_WAVE_WARM_REV,
-        PER_KEY_EFFECT_COL_WAVE_FULL, PER_KEY_EFFECT_COL_WAVE_FULL_REV,
-    };
-    if (!group) {
-        for (int i = 0; i < (int)ARRAY_SIZE(group_col_wave); i++) {
-            if (group_col_wave[i] == cur) {
-                group = group_col_wave;
-                group_len = ARRAY_SIZE(group_col_wave);
-                break;
-            }
-        }
-    }
-    if (!group) {
-        if (cur == PER_KEY_EFFECT_STARRY) {
-            return 0; /* single-member group, no sub-effects */
-        }
-        return -ENOTSUP;
-    }
-
-    /* Find current index within group */
-    int idx = 0;
-    for (int i = 0; i < group_len; i++) {
-        if (group[i] == cur) {
-            idx = i;
-            break;
-        }
-    }
-
     idx = (idx + group_len + direction) % group_len;
+    setting_row_show(SETTING_ROW_SUB_EFFECT, false);
     return zmk_led_map_select_effect(group[idx]);
 }
 
+/* Idle timeout feedback on the caps LED: a red (0) to purple (100) gauge. */
 static void led_map_show_adjust(uint8_t level) {
     indicator_cache.adjust_at = k_uptime_get();
-    indicator_cache.adjust_level = level;
+    indicator_cache.adjust_hue = (uint16_t)((uint32_t)level * 280 / 100);
 }
 
 int zmk_led_map_change_hue(int direction) {
     int h = (int)lm_state.color.h + HUE_MAX + (direction * CONFIG_ZMK_RGB_UNDERGLOW_HUE_STEP);
     lm_state.color.h = h % HUE_MAX;
-    led_map_show_adjust((uint8_t)(lm_state.color.h * 100 / HUE_MAX));
+    setting_row_show(SETTING_ROW_HUE, false); /* hue wraps: no limit */
     return led_map_save_state();
 }
 
 int zmk_led_map_change_sat(int direction) {
     int s = (int)lm_state.color.s + (direction * CONFIG_ZMK_RGB_UNDERGLOW_SAT_STEP);
+    setting_row_show(SETTING_ROW_SAT, s < 0 || s > SAT_MAX);
     lm_state.color.s = CLAMP(s, 0, SAT_MAX);
-    led_map_show_adjust(lm_state.color.s);
     return led_map_save_state();
 }
 
 int zmk_led_map_change_brt(int direction) {
-    /* Keep a few steps of floor so the LEDs never dim to nothing, but never
-     * above the configured start brightness (BRD must not brighten). */
-    int brt_min = MIN(CONFIG_ZMK_RGB_UNDERGLOW_BRT_STEP * 3, CONFIG_ZMK_LED_MAP_BRT_START);
+    int brt_min = color_brt_min();
     int b = (int)lm_state.color.b + (direction * CONFIG_ZMK_RGB_UNDERGLOW_BRT_STEP);
+    setting_row_show(SETTING_ROW_BRT, b < brt_min || b > BRT_MAX);
     lm_state.color.b = CLAMP(b, brt_min, BRT_MAX);
-    led_map_show_adjust(lm_state.color.b);
     return led_map_save_state();
 }
 
 int zmk_led_map_change_spd(int direction) {
-    if (lm_state.animation_speed == 1 && direction < 0) {
-        return 0;
-    }
     int spd = (int)lm_state.animation_speed + direction;
-    lm_state.animation_speed = CLAMP(spd, 1, 5);
-    led_map_show_adjust(lm_state.animation_speed * 20);
+    bool at_limit = spd < 1 || spd > SPEED_MAX;
+    setting_row_show(SETTING_ROW_SPD, at_limit);
+    if (at_limit) {
+        led_map_request_timer_check();
+        return 0; /* unchanged: nothing to save */
+    }
+    lm_state.animation_speed = spd;
     return led_map_save_state();
 }
 
@@ -1547,6 +2086,36 @@ int zmk_led_map_change_idle_timeout(int direction) {
         (uint8_t)((t - IDLE_TIMEOUT_MIN_MS) * 100 / (IDLE_TIMEOUT_MAX_MS - IDLE_TIMEOUT_MIN_MS));
     led_map_show_adjust(level);
     return led_map_save_state();
+}
+
+int zmk_led_map_play_lock_animation(void) {
+    led_map_locking = true;
+    sys_anim_begin(SYS_ANIM_LOCK);
+    led_map_request_timer_check();
+    return LOCK_ANIM_MS;
+}
+
+int zmk_led_map_show_denied(void) {
+    indicator_cache.denied_at = k_uptime_get();
+    led_map_request_timer_check();
+    return 0;
+}
+
+int zmk_led_map_show_profile_selected(void) {
+    if (zmk_endpoint_get_selected().transport != ZMK_TRANSPORT_USB) {
+        return 0; /* on BLE the profile event shows the status */
+    }
+    indicator_cache.denied_at = 0;
+    indicator_cache.bt_on_wire_at = k_uptime_get();
+    led_map_request_timer_check();
+    return 0;
+}
+
+int zmk_led_map_show_setting_keys(uint64_t keys) {
+    setting_keys = keys;
+    setting_keys_at = k_uptime_get();
+    led_map_request_timer_check();
+    return 0;
 }
 
 int zmk_led_map_show_battery(void) {
@@ -1582,8 +2151,17 @@ static int led_map_init(void) {
     memset(pixels, 0, sizeof(pixels));
     memset(key_states, 0, sizeof(key_states));
 
+    board_geometry_init();
+
     /* Initialize indicator cache */
     indicator_cache.active_layer = zmk_keymap_highest_layer_active();
+
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LOCK_MODE)
+    /* The lock check runs earlier in boot; greet a successful unlock. */
+    if (zmk_lock_mode_unlocked_this_boot()) {
+        sys_anim_begin(SYS_ANIM_UNLOCK);
+    }
+#endif
 
 #if IS_ENABLED(CONFIG_ZMK_BLE)
     /* Note: this runs before settings_load() restores bonds, so these reads

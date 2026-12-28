@@ -157,6 +157,16 @@ config USB_NUMOF_EP_WRITE_RETRIES
 config USB_HID_POLL_INTERVAL_MS
     default 1
 
+config ZMK_USB_PRIORITY
+    bool "Switch output to USB when a USB host connects"
+    help
+      When a USB host finishes connecting (cable plugged in, or host
+      rebooted), make USB the preferred output even if BLE was selected.
+      The output can still be toggled back to BLE afterwards (&out OUT_TOG /
+      OUT_BLE); that choice holds until the next USB connection. The
+      automatic switch is not written to flash, so the stored preference
+      stays the last explicit choice and is what a boot without USB uses.
+
 endif # ZMK_USB
 
 menuconfig ZMK_BLE

@@ -17,6 +17,9 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/behavior.h>
 
 #include <zmk/ble.h>
+#if IS_ENABLED(CONFIG_ZMK_LED_MAP)
+#include <zmk/led_map.h>
+#endif
 
 #if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
 
@@ -88,6 +91,16 @@ static const struct behavior_parameter_metadata metadata = {
 
 #endif // IS_ENABLED(CONFIG_ZMK_BEHAVIOR_METADATA)
 
+/* Feedback for a profile picked with a key press. */
+static int profile_selected(int err) {
+#if IS_ENABLED(CONFIG_ZMK_LED_MAP)
+    if (err >= 0) {
+        zmk_led_map_show_profile_selected();
+    }
+#endif
+    return err;
+}
+
 static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
                                      struct zmk_behavior_binding_event event) {
     switch (binding->param1) {
@@ -95,11 +108,11 @@ static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
         zmk_ble_clear_bonds();
         return 0;
     case BT_NXT_CMD:
-        return zmk_ble_prof_next();
+        return profile_selected(zmk_ble_prof_next());
     case BT_PRV_CMD:
-        return zmk_ble_prof_prev();
+        return profile_selected(zmk_ble_prof_prev());
     case BT_SEL_CMD:
-        return zmk_ble_prof_select(binding->param2);
+        return profile_selected(zmk_ble_prof_select(binding->param2));
     case BT_CLR_ALL_CMD:
         zmk_ble_clear_all_bonds();
         return 0;

@@ -51,7 +51,10 @@ static const uint64_t lock_wake_mask =
 /* Poll interval while waiting for held wake keys to be released. */
 #define LOCK_RELEASE_POLL_MS 200
 
-static uint8_t lock_locked; /* persisted flag, loaded from settings */
+static uint8_t lock_locked;     /* persisted flag, loaded from settings */
+static bool unlocked_this_boot; /* booted locked and came out unlocked */
+
+bool zmk_lock_mode_unlocked_this_boot(void) { return unlocked_this_boot; }
 
 static int lock_mode_settings_set(const char *name, size_t len, settings_read_cb read_cb,
                                   void *cb_arg) {
@@ -89,6 +92,11 @@ int zmk_lock_mode_enter(void) {
     zmk_ble_save_profile_now(); /* active BLE profile */
 #endif
     zmk_endpoint_save_preferred_now(); /* USB/BLE output preference */
+#endif
+
+#if IS_ENABLED(CONFIG_ZMK_LED_MAP)
+    /* Let the lock animation play out (it ends dark) before powering off. */
+    k_msleep(zmk_led_map_play_lock_animation() + 100);
 #endif
 
     LOG_INF("lock mode: locking");
@@ -169,6 +177,8 @@ static int lock_mode_boot_check(void) {
      * a soft reset after flashing — means deliberate physical access:
      * force-unlock and boot normally. (reset_reas was read and cleared
      * above, on every boot.) */
+    unlocked_this_boot = true; /* every path below either unlocks or powers off */
+
     if ((reset_reas & NRF_POWER_RESETREAS_OFF_MASK) == 0) {
         lock_save_flag(0);
         LOG_INF("lock mode: unlocked by power-on/reset");

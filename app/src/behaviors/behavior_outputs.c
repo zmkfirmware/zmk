@@ -14,6 +14,12 @@
 
 #include <zmk/behavior.h>
 #include <zmk/endpoints.h>
+#if IS_ENABLED(CONFIG_ZMK_USB)
+#include <zmk/usb.h>
+#endif
+#if IS_ENABLED(CONFIG_ZMK_LED_MAP)
+#include <zmk/led_map.h>
+#endif
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
@@ -61,12 +67,26 @@ static const struct behavior_parameter_metadata metadata = {
 
 #endif // IS_ENABLED(CONFIG_ZMK_BEHAVIOR_METADATA)
 
+/* Tell the user why nothing happens when switching to USB without a host.
+ * For OUT_TOG this goes by the connection, not the resulting preference:
+ * without USB no press of the toggle can reach it, whichever way the stored
+ * preference flips. */
+static void show_if_usb_missing(void) {
+#if IS_ENABLED(CONFIG_ZMK_USB) && IS_ENABLED(CONFIG_ZMK_LED_MAP)
+    if (!zmk_usb_is_hid_ready()) {
+        zmk_led_map_show_denied();
+    }
+#endif
+}
+
 static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
                                      struct zmk_behavior_binding_event event) {
     switch (binding->param1) {
     case OUT_TOG:
+        show_if_usb_missing();
         return zmk_endpoint_toggle_preferred_transport();
     case OUT_USB:
+        show_if_usb_missing();
         return zmk_endpoint_set_preferred_transport(ZMK_TRANSPORT_USB);
     case OUT_BLE:
         return zmk_endpoint_set_preferred_transport(ZMK_TRANSPORT_BLE);
@@ -79,8 +99,16 @@ static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
     return -ENOTSUP;
 }
 
+/* Without a release handler the release returns -ENOTSUP, which stops the
+ * position event before later listeners (e.g. the LED map) see the key go up. */
+static int on_keymap_binding_released(struct zmk_behavior_binding *binding,
+                                      struct zmk_behavior_binding_event event) {
+    return ZMK_BEHAVIOR_OPAQUE;
+}
+
 static const struct behavior_driver_api behavior_outputs_driver_api = {
     .binding_pressed = on_keymap_binding_pressed,
+    .binding_released = on_keymap_binding_released,
 #if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_METADATA)
     .parameter_metadata = &metadata,
 #endif // IS_ENABLED(CONFIG_ZMK_BEHAVIOR_METADATA)

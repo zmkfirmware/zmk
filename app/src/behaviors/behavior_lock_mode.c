@@ -13,6 +13,9 @@
 #include <zmk/behavior.h>
 #include <zmk/usb.h>
 #include <zmk/lock_mode.h>
+#if IS_ENABLED(CONFIG_ZMK_LED_MAP)
+#include <zmk/led_map.h>
+#endif
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -20,6 +23,9 @@ static int on_keymap_binding_pressed(struct zmk_behavior_binding *binding,
                                      struct zmk_behavior_binding_event event) {
     if (zmk_usb_is_powered()) {
         LOG_INF("lock mode ignored: USB powered");
+#if IS_ENABLED(CONFIG_ZMK_LED_MAP)
+        zmk_led_map_show_denied();
+#endif
         return ZMK_BEHAVIOR_OPAQUE;
     }
 

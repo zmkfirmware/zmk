@@ -33,3 +33,22 @@ static const uint8_t per_key_col[PER_KEY_COUNT] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,     /* Row 3: 11 keys */
     0, 1, 2, 3, 4, 5, 6, 7,               /* Row 4: 8 keys  */
 };
+
+/* Key centers from the physical layout, in 1/100 key units (1u = 100), for
+ * effects that need real geometry (ripple, lock/unlock rings). Keep in sync
+ * with the physical-layout node in derivative-rev-a_nrf52840_zmk.dts. */
+#define PER_KEY_GEOMETRY 1
+static const int16_t per_key_x[PER_KEY_COUNT] = {
+    100, 200, 300, 400, 500, 600,                                    /* Row 0 */
+    50,  150, 250, 350, 450, 550, 650,  750,  850, 950,  1050, 1150, /* Row 1 */
+    62,  175, 275, 375, 475, 575, 675,  775,  875, 975,  1112,       /* Row 2 */
+    87,  225, 325, 425, 525, 625, 725,  825,  925, 1025, 1137,       /* Row 3 */
+    87,  200, 362, 512, 687, 837, 1000, 1112,                        /* Row 4 */
+};
+static const int16_t per_key_y[PER_KEY_COUNT] = {
+    50,  50,  50,  50,  50,  50,                                /* Row 0 */
+    150, 150, 150, 150, 150, 150, 150, 150, 150, 150, 150, 150, /* Row 1 */
+    250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,      /* Row 2 */
+    350, 350, 350, 350, 350, 350, 350, 350, 350, 350, 350,      /* Row 3 */
+    450, 450, 475, 475, 475, 475, 450, 450,                     /* Row 4 */
+};
