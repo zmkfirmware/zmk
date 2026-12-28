@@ -36,6 +36,15 @@ CONFIG_ZMK_LED_MAP_INDICATOR_BRT_MAX=30
 CONFIG_ZMK_LED_MAP_EFF_START=6
 CONFIG_ZMK_HID_INDICATORS=y
 
+# One slot per key: every change found in one matrix scan is queued before any
+# is processed, and changes that don't fit are dropped (a lost release leaves
+# the key stuck down)
+CONFIG_ZMK_KSCAN_EVENT_QUEUE_SIZE=48
+
+# The LED rendering and strip transfer run on this thread; the default 768
+# bytes leaves almost no margin
+CONFIG_ZMK_LOW_PRIORITY_THREAD_STACK_SIZE=2048
+
 # 1000 Hz USB polling rate
 CONFIG_USB_HID_POLL_INTERVAL_MS=1
 

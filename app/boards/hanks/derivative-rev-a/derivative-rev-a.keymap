@@ -27,6 +27,29 @@
              * matrix transform. Held alone for 3s to wake from lock. */
             wake-columns = <31 14>;
         };
+
+        /* Clears the current BLE profile's pairing only when held for 1s, so
+         * a stray tap can't wipe it. Other key presses don't cut the wait
+         * short (tap-preferred). Usage: &bt_hold BT_CLR */
+        bt_hold: bt_hold {
+            compatible = "zmk,behavior-hold-tap";
+            display-name = "Hold for Bluetooth";
+            #binding-cells = <2>;
+            flavor = "tap-preferred";
+            tapping-term-ms = <1000>;
+            bindings = <&bt>, <&none>;
+        };
+
+        /* Same for the bootloader, which stops the keyboard until it is reset
+         * or flashed. Usage: &boot_hold 0 0 */
+        boot_hold: boot_hold {
+            compatible = "zmk,behavior-hold-tap";
+            display-name = "Hold for Bootloader";
+            #binding-cells = <2>;
+            flavor = "tap-preferred";
+            tapping-term-ms = <1000>;
+            bindings = <&bootloader>, <&none>;
+        };
     };
 
     keymap {
@@ -67,14 +90,14 @@
         second_layer {
 
             // | --- | --- | --- | --- | --- | TO(5) |
-            // | ` | ← | ↓ | ↑ | → | --- | OUT | BT0 | BT1 | BT2 | BT3 | CLR |
-            // | --- | F1 | F2 | F3 | F4 | F5 | --- | TO(4) | --- | --- | BOOT |
+            // | ` | ← | ↓ | ↑ | → | --- | OUT | BT0 | BT1 | BT2 | BT3 | CLR (hold 1s) |
+            // | --- | F1 | F2 | F3 | F4 | F5 | --- | TO(4) | --- | --- | BOOT (hold 1s) |
             // | --- | F6 | F7 | F8 | F9 | F10 | F11 | F12 | --- | --- | SHIFT |
             // | --- | --- | --- | BAT | studio_unlock | --- | --- | LOCK_MODE |
             bindings = <
                 &trans  &trans  &trans  &trans  &trans  &to FIFTH
-                &kp GRAVE  &kp LEFT  &kp DOWN  &kp UP  &kp RIGHT  &trans  &out OUT_TOG  &bt BT_SEL 0  &bt BT_SEL 1  &bt BT_SEL 2  &bt BT_SEL 3  &bt BT_CLR
-                &trans  &kp F1  &kp F2  &kp F3  &kp F4  &kp F5  &trans  &to FOURTH  &trans  &trans  &bootloader
+                &kp GRAVE  &kp LEFT  &kp DOWN  &kp UP  &kp RIGHT  &trans  &out OUT_TOG  &bt BT_SEL 0  &bt BT_SEL 1  &bt BT_SEL 2  &bt BT_SEL 3  &bt_hold BT_CLR
+                &trans  &kp F1  &kp F2  &kp F3  &kp F4  &kp F5  &trans  &to FOURTH  &trans  &trans  &boot_hold 0 0
                 &trans  &kp F6  &kp F7  &kp F8  &kp F9  &kp F10  &kp F11  &kp F12  &trans  &trans  &kp RSHFT
                 &trans  &trans  &trans  &led_map LED_MAP_BAT  &studio_unlock  &trans  &trans  &lock_mode
             >;
