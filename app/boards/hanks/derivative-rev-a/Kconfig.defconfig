@@ -15,6 +15,9 @@ config USB_NRFX
     default y
 endif
 
+config ZMK_USB_PRIORITY
+    default y
+
 if ZMK_STUDIO
 config ZMK_STUDIO_LOCKING
     default y

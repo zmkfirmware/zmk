@@ -52,6 +52,7 @@ static struct zmk_endpoint_instance current_instance = {};
 static enum zmk_transport preferred_transport = DEFAULT_TRANSPORT;
 
 static void update_current_endpoint(void);
+static bool is_usb_ready(void);
 
 #if IS_ENABLED(CONFIG_SETTINGS)
 static void endpoints_save_preferred_work(struct k_work *work) {
@@ -409,6 +410,13 @@ static int endpoint_settings_set(const char *name, size_t len, settings_read_cb 
 }
 
 static int endpoint_settings_commit(void) {
+#if IS_ENABLED(CONFIG_ZMK_USB_PRIORITY)
+    /* USB may have connected before settings loaded; the stored preference
+     * just overwrote the switch to USB, so apply it again. */
+    if (is_usb_ready()) {
+        preferred_transport = ZMK_TRANSPORT_USB;
+    }
+#endif
     update_current_endpoint();
     return 0;
 }
@@ -433,6 +441,30 @@ static bool is_ble_ready(void) {
     return false;
 #endif
 }
+
+#if IS_ENABLED(CONFIG_ZMK_USB_PRIORITY)
+/* USB readiness seen at the previous endpoint update, to detect a fresh
+ * USB connection (not-ready -> ready). */
+static bool usb_was_ready;
+
+/*
+ * On a fresh USB connection, make USB the preferred transport so a plugged-in
+ * keyboard types over USB even if BLE was last selected. The user can still
+ * switch back to BLE afterwards; that holds until the next USB connection.
+ * Host suspend/resume keeps USB "ready", so it doesn't override the choice.
+ * Deliberately not saved: the stored preference stays the user's last
+ * explicit choice, and this also avoids a flash write on every plug-in.
+ */
+static void apply_usb_priority(void) {
+    bool ready = is_usb_ready();
+
+    if (ready && !usb_was_ready && preferred_transport != ZMK_TRANSPORT_USB) {
+        LOG_INF("USB connected: prioritizing USB output");
+        preferred_transport = ZMK_TRANSPORT_USB;
+    }
+    usb_was_ready = ready;
+}
+#endif
 
 static enum zmk_transport get_selected_transport(void) {
     switch (preferred_transport) {
@@ -510,6 +542,9 @@ static void update_current_endpoint(void) {
 }
 
 static int endpoint_listener(const zmk_event_t *eh) {
+#if IS_ENABLED(CONFIG_ZMK_USB_PRIORITY)
+    apply_usb_priority();
+#endif
     update_current_endpoint();
     return 0;
 }
