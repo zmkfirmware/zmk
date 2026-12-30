@@ -31,5 +31,6 @@ Each child node can have the following properties:
 | `key-positions`         | array         | A list of key position indices for the keys which should trigger the combo                                                                |               |
 | `timeout-ms`            | int           | All the keys in `key-positions` must be pressed within this time in milliseconds to trigger the combo                                     | 50            |
 | `require-prior-idle-ms` | int           | If any non-modifier key is pressed within `require-prior-idle-ms` before a key in the combo, the key will not be considered for the combo | -1 (disabled) |
+| `ordered`               | bool          | Requires keys to be pressed in the order listed in `key-positions`                                                                        | false         |
 | `slow-release`          | bool          | Releases the combo when all keys are released instead of when any key is released                                                         | false         |
 | `layers`                | array         | A list of layers on which the combo may be triggered. Omission of this property allows all layers.                                        |               |

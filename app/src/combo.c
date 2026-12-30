@@ -9,6 +9,7 @@
 #include <zephyr/device.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/dlist.h>
+#include <zephyr/sys/math_extras.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/kernel.h>
 
@@ -55,6 +56,7 @@ struct combo_cfg {
     // if slow release is set, the combo releases when the last key is released.
     // otherwise, the combo releases when the first key is released.
     bool slow_release;
+    bool ordered;
 };
 
 struct active_combo {
@@ -84,6 +86,7 @@ struct active_combo {
                         .key_position_len = DT_PROP_LEN(n, key_positions),                         \
                         .behavior = ZMK_KEYMAP_EXTRACT_BINDING(0, n),                              \
                         .slow_release = DT_PROP(n, slow_release),                                  \
+                        .ordered = DT_PROP(n, ordered),                                            \
                         .layer_mask = NODE_PROP_BITMASK(n, layers),                                \
                     }, ),                                                                          \
                 ())
@@ -105,7 +108,7 @@ static const struct combo_cfg combos[] = {
 #define COMBO_CHILDREN_COUNT (0 DT_INST_FOREACH_CHILD(0, COMBO_ONE))
 
 // We need at least 4 bytes to avoid alignment issues
-#define BYTES_FOR_COMBOS_MASK DIV_ROUND_UP(COMBO_CHILDREN_COUNT, 32)
+#define BYTES_FOR_COMBOS_MASK DIV_ROUND_UP(COMBO_CHILDREN_COUNT, NUM_BITS(uint32_t))
 
 uint8_t pressed_keys_count = 0;
 // set of keys pressed
@@ -159,6 +162,11 @@ static bool is_quick_tap(const struct combo_cfg *combo, int64_t timestamp) {
     return (last_tapped_timestamp + combo->require_prior_idle_ms) > timestamp;
 }
 
+static bool combo_matches_order(const struct combo_cfg *combo, int32_t position) {
+    return !combo->ordered || (pressed_keys_count < combo->key_position_len &&
+                               combo->key_positions[pressed_keys_count] == position);
+}
+
 static int setup_candidates_for_first_keypress(int32_t position, int64_t timestamp) {
     int number_of_combo_candidates = 0;
     uint8_t highest_active_layer = zmk_keymap_highest_layer_active();
@@ -166,7 +174,8 @@ static int setup_candidates_for_first_keypress(int32_t position, int64_t timesta
     for (size_t i = 0; i < ARRAY_SIZE(combos); i++) {
         if (sys_bitfield_test_bit((mem_addr_t)&combo_lookup[position], i)) {
             const struct combo_cfg *combo = &combos[i];
-            if (combo_active_on_layer(combo, highest_active_layer) &&
+            if (combo_matches_order(combo, position) &&
+                combo_active_on_layer(combo, highest_active_layer) &&
                 !is_quick_tap(combo, timestamp)) {
                 sys_bitfield_set_bit((mem_addr_t)&candidates, i);
                 number_of_combo_candidates++;
@@ -192,6 +201,13 @@ static int filter_candidates(int32_t position) {
     int matches = 0;
     for (int i = 0; i < BYTES_FOR_COMBOS_MASK; i++) {
         candidates[i] &= combo_lookup[position][i];
+        // Only check combos that contain every key pressed so far.
+        for (uint32_t bits = candidates[i]; bits; bits &= bits - 1) {
+            int bit = u32_count_trailing_zeros(bits);
+            if (!combo_matches_order(&combos[i * NUM_BITS(uint32_t) + bit], position)) {
+                candidates[i] &= ~BIT(bit);
+            }
+        }
         if (matches < 2) {
             matches += zero_one_or_more_bits(candidates[i]);
         }
