@@ -76,6 +76,11 @@ struct kscan_matrix_data {
     /** Array of length config->inputs.len */
     struct kscan_matrix_irq_callback *irqs;
 #endif
+    /**
+     * True if any output may have been left active outside of a scan, either
+     * because interrupts are enabled or because a scan failed part way.
+     */
+    bool outputs_active;
     /** Timestamp of the current or scheduled scan. */
     int64_t scan_time;
     /**
@@ -151,6 +156,8 @@ static int kscan_matrix_interrupt_configure(const struct device *dev, const gpio
 
 #if USE_INTERRUPTS
 static int kscan_matrix_interrupt_enable(const struct device *dev) {
+    struct kscan_matrix_data *data = dev->data;
+
     int err = kscan_matrix_interrupt_configure(dev, GPIO_INT_LEVEL_ACTIVE);
     if (err) {
         return err;
@@ -158,12 +165,15 @@ static int kscan_matrix_interrupt_enable(const struct device *dev) {
 
     // While interrupts are enabled, set all outputs active so a pressed key
     // will trigger an interrupt.
+    data->outputs_active = true;
     return kscan_matrix_set_all_outputs(dev, 1);
 }
 #endif
 
 #if USE_INTERRUPTS
 static int kscan_matrix_interrupt_disable(const struct device *dev) {
+    struct kscan_matrix_data *data = dev->data;
+
     int err = kscan_matrix_interrupt_configure(dev, GPIO_INT_DISABLE);
     if (err) {
         return err;
@@ -171,7 +181,13 @@ static int kscan_matrix_interrupt_disable(const struct device *dev) {
 
     // While interrupts are disabled, set all outputs inactive so
     // kscan_matrix_read() can scan them one by one.
-    return kscan_matrix_set_all_outputs(dev, 0);
+    err = kscan_matrix_set_all_outputs(dev, 0);
+    if (err) {
+        return err;
+    }
+
+    data->outputs_active = false;
+    return 0;
 }
 #endif
 
@@ -183,7 +199,10 @@ static void kscan_matrix_irq_callback_handler(const struct device *port, struct 
     struct kscan_matrix_data *data = irq_data->dev->data;
 
     // Disable our interrupts temporarily to avoid re-entry while we scan.
-    kscan_matrix_interrupt_disable(data->dev);
+    // The outputs are set inactive by kscan_matrix_read() instead of here,
+    // because they may be on a bus (an I2C GPIO expander, an SPI shift
+    // register...) that cannot be used from interrupt context.
+    kscan_matrix_interrupt_configure(data->dev, GPIO_INT_DISABLE);
 
     data->scan_time = k_uptime_get();
 
@@ -200,10 +219,30 @@ static void kscan_matrix_read_continue(const struct device *dev) {
     k_work_reschedule(&data->work, K_TIMEOUT_ABS_MS(data->scan_time));
 }
 
+static void kscan_matrix_read_retry(const struct device *dev) {
+    const struct kscan_matrix_config *config = dev->config;
+    struct kscan_matrix_data *data = dev->data;
+
+    // Leave every output inactive if possible. If this fails too, the next
+    // scan tries again before reading.
+    data->outputs_active = (kscan_matrix_set_all_outputs(dev, 0) != 0);
+
+    data->scan_time = k_uptime_get() + config->poll_period_ms;
+
+    k_work_reschedule(&data->work, K_TIMEOUT_ABS_MS(data->scan_time));
+}
+
 static void kscan_matrix_read_end(const struct device *dev) {
 #if USE_INTERRUPTS
     // Return to waiting for an interrupt.
-    kscan_matrix_interrupt_enable(dev);
+    int err = kscan_matrix_interrupt_enable(dev);
+    if (err) {
+        // Some outputs may not be active, so a key press might not trigger an
+        // interrupt. Keep scanning until interrupts can be enabled.
+        LOG_ERR("Failed to enable interrupts: %i", err);
+        kscan_matrix_interrupt_configure(dev, GPIO_INT_DISABLE);
+        kscan_matrix_read_retry(dev);
+    }
 #else
     struct kscan_matrix_data *data = dev->data;
     const struct kscan_matrix_config *config = dev->config;
@@ -215,14 +254,23 @@ static void kscan_matrix_read_end(const struct device *dev) {
 #endif
 }
 
-static int kscan_matrix_read(const struct device *dev) {
+static int kscan_matrix_scan(const struct device *dev) {
     struct kscan_matrix_data *data = dev->data;
     const struct kscan_matrix_config *config = dev->config;
 
-    // Scan the matrix.
+    if (data->outputs_active) {
+        int err = kscan_matrix_set_all_outputs(dev, 0);
+        if (err) {
+            return err;
+        }
+
+        data->outputs_active = false;
+    }
+
     for (int i = 0; i < config->outputs.len; i++) {
         const struct kscan_gpio *out_gpio = &config->outputs.gpios[i];
 
+        data->outputs_active = true;
         int err = gpio_pin_set_dt(&out_gpio->spec, 1);
         if (err) {
             LOG_ERR("Failed to set output %i active: %i", out_gpio->index, err);
@@ -253,10 +301,28 @@ static int kscan_matrix_read(const struct device *dev) {
             LOG_ERR("Failed to set output %i inactive: %i", out_gpio->index, err);
             return err;
         }
+        data->outputs_active = false;
 
 #if CONFIG_ZMK_KSCAN_MATRIX_WAIT_BETWEEN_OUTPUTS > 0
         k_busy_wait(CONFIG_ZMK_KSCAN_MATRIX_WAIT_BETWEEN_OUTPUTS);
 #endif
+    }
+
+    return 0;
+}
+
+static int kscan_matrix_read(const struct device *dev) {
+    struct kscan_matrix_data *data = dev->data;
+    const struct kscan_matrix_config *config = dev->config;
+
+    int err = kscan_matrix_scan(dev);
+    if (err) {
+        // Do not stop scanning on a GPIO error (e.g. a NACK or timeout from an
+        // I2C GPIO expander). Interrupts are disabled while scanning, so if no
+        // further scan were scheduled, no key press would be detected again
+        // until reset.
+        kscan_matrix_read_retry(dev);
+        return err;
     }
 
     // Process the new state.
