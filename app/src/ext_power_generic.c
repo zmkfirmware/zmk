@@ -30,7 +30,8 @@ struct ext_power_generic_config {
 struct ext_power_generic_data {
     bool status;
 #if IS_ENABLED(CONFIG_SETTINGS)
-    bool settings_init;
+    bool has_saved_status;
+    bool saved_status;
 #endif
 };
 
@@ -40,8 +41,16 @@ static void ext_power_save_state_work(struct k_work *work) {
     const struct device *ext_power = DEVICE_DT_GET(DT_DRV_INST(0));
     struct ext_power_generic_data *data = ext_power->data;
 
+    // Compare after debouncing so a round trip to the saved state also skips storage.
+    bool status = data->status;
+    if (data->has_saved_status && data->saved_status == status) {
+        return;
+    }
+
     snprintf(setting_path, sizeof(setting_path), "ext_power/state/%s", ext_power->name);
-    settings_save_one(setting_path, &data->status, sizeof(data->status));
+    int rc = settings_save_one(setting_path, &status, sizeof(status));
+    data->saved_status = status;
+    data->has_saved_status = (rc == 0);
 }
 
 static struct k_work_delayable ext_power_save_work;
@@ -101,8 +110,9 @@ static int ext_power_settings_set_status(const struct device *dev, size_t len,
     }
 
     int rc = read_cb(cb_arg, &data->status, sizeof(data->status));
-    if (rc >= 0) {
-        data->settings_init = true;
+    if (rc == sizeof(data->status)) {
+        data->saved_status = data->status;
+        data->has_saved_status = true;
 
         if (data->status) {
             ext_power_generic_enable(dev);
@@ -131,7 +141,7 @@ static int ext_power_settings_commit() {
     const struct device *dev = DEVICE_DT_GET(DT_DRV_INST(0));
     struct ext_power_generic_data *data = dev->data;
 
-    if (!data->settings_init) {
+    if (!data->has_saved_status) {
 
         data->status = true;
         k_work_schedule(&ext_power_save_work, K_NO_WAIT);
@@ -198,7 +208,7 @@ static const struct ext_power_generic_config config = {
 static struct ext_power_generic_data data = {
     .status = false,
 #if IS_ENABLED(CONFIG_SETTINGS)
-    .settings_init = false,
+    .has_saved_status = false,
 #endif
 };
 
